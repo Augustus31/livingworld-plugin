@@ -37,6 +37,7 @@ public class Main extends JavaPlugin implements Listener, CommandExecutor, TabCo
     private RainSimple rainSimple;
     private Weather customWeather;
     private Seasons seasons;
+    private Animals animals;
 
     @Override
     public void onEnable() {
@@ -67,6 +68,9 @@ public class Main extends JavaPlugin implements Listener, CommandExecutor, TabCo
         
         seasons = new Seasons(this);
         seasons.register();
+        
+        animals = new Animals(this);
+        animals.register();
     }
     
     @Override
@@ -84,6 +88,8 @@ public class Main extends JavaPlugin implements Listener, CommandExecutor, TabCo
         }
         
         if (seasons != null) seasons.shutdown();
+        
+        if (animals != null) animals.shutdown();
     }
 
     @Override

@@ -11,7 +11,6 @@ import org.bukkit.World;
 import org.bukkit.attribute.Attribute;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockState;
-import org.bukkit.block.data.type.Snow;
 import org.bukkit.boss.BarColor;
 import org.bukkit.boss.BarStyle;
 import org.bukkit.boss.BossBar;
@@ -52,16 +51,6 @@ public final class Raid implements Listener {
     private static final String ACTIVE = ROOT + ".active";
     private static final long DAY_TICKS = 24000L;
     private static final double VILLAGE_RADIUS = 30.0;
-    private static final int BABY_SPAWN_RADIUS = 30;
-    private static final double BABY_SKIN_SOURCE_RADIUS = 20.0;
-    private static final Villager.Type[] RAID_BABY_SKINS = {
-        Villager.Type.DESERT,
-        Villager.Type.JUNGLE,
-        Villager.Type.SAVANNA,
-        Villager.Type.SNOW,
-        Villager.Type.SWAMP,
-        Villager.Type.TAIGA
-    };
     private static final double BELL_MERGE_RADIUS = 100.0;
     private static final double DISPLAY_RADIUS = 100.0;
     private static final int MIN_VILLAGERS = 3;
@@ -69,7 +58,6 @@ public final class Raid implements Listener {
     private static final int INTERMISSION_SECONDS = 10;
     private static final long WAVE_DURATION_MILLIS = 60_000L;
     private static final String KILLS_PATH = ROOT + ".pending-wave-kills";
-    private static final String BIRTHS_PATH = ROOT + ".pending-births";
 
     private final JavaPlugin plugin;
     private final BetterVillagers betterVillagers;
@@ -112,7 +100,6 @@ public final class Raid implements Listener {
         });
         Bukkit.getPluginManager().registerEvents(this, plugin);
         loadPendingWork();
-        spawnLegacyBirthsOnce();
         loadActiveRaid();
         task = Bukkit.getScheduler().runTaskTimer(plugin, this::tick, 20L, 20L);
     }
@@ -344,6 +331,7 @@ public final class Raid implements Listener {
     }
 
     private void startRaid(Location bell) {
+        plugin.getConfig().set(ACTIVE + ".villagers-killed", 0);
         worldId = bell.getWorld().getUID();
         bellX = bell.getBlockX();
         bellY = bell.getBlockY();
@@ -519,131 +507,31 @@ public final class Raid implements Listener {
             if (mob != null) mob.remove();
         }
         raiders.clear();
+        int killed = plugin.getConfig().getInt(ACTIVE + ".villagers-killed", 0);
         plugin.getConfig().set(ACTIVE, null);
         savePendingWork();
         applyBoost(anotherVanillaRaidExists(null));
-        World world = Bukkit.getWorld(worldId);
-        if (world != null) {
-            spawnRaidBabies(world, bellX, bellY, bellZ, 5);
-        } else {
-            plugin.getLogger().warning("Cannot spawn raid babies: the raid world is unavailable.");
-        }
         Bukkit.broadcastMessage(
                 message != null
                         ? message
                         : won
                                 ? "§aThe Death Eater Raid has been defeated!"
                                 : "§cThe Death Eater Raid has ended: the village was lost.");
+        Bukkit.broadcastMessage("§eVillagers killed during the raid: " + killed + ".");
     }
 
-    private void spawnRaidBabies(World world, int bellX, int bellY, int bellZ, int count) {
-        List<Location> locations = findBabySpawnLocations(world, bellX, bellY, bellZ);
-        if (locations.isEmpty()) {
-            plugin.getLogger()
-                    .warning(
-                            "Could not spawn raid baby villagers: no open grass, sand, podzol,"
-                                    + " or snow was found within 30 blocks of the bell.");
-            return;
-        }
-        Location bell = new Location(world, bellX + 0.5, bellY + 0.5, bellZ + 0.5);
-        Villager.Type sourceType = null;
-        int eligibleVillagers = 0;
-        for (Entity entity :
-                world.getNearbyEntities(
-                        bell,
-                        BABY_SKIN_SOURCE_RADIUS,
-                        BABY_SKIN_SOURCE_RADIUS,
-                        BABY_SKIN_SOURCE_RADIUS)) {
-            if (entity instanceof Villager villager
-                    && villager.isValid()
-                    && !villager.isDead()
-                    && villager.getLocation().distanceSquared(bell)
-                            <= BABY_SKIN_SOURCE_RADIUS * BABY_SKIN_SOURCE_RADIUS
-                    && ThreadLocalRandom.current().nextInt(++eligibleVillagers) == 0) {
-                sourceType = villager.getVillagerType();
-            }
-        }
-        final Villager.Type inheritedType = sourceType;
-        int spawned = 0;
-        for (int i = 0; i < count; i++) {
-            try {
-                Villager baby =
-                        world.spawn(
-                                locations.get(i % locations.size()),
-                                Villager.class,
-                                CreatureSpawnEvent.SpawnReason.CUSTOM,
-                                child -> {
-                                    child.setBaby();
-                                    child.setVillagerType(
-                                            inheritedType != null
-                                                    ? inheritedType
-                                                    : RAID_BABY_SKINS[
-                                                            ThreadLocalRandom.current()
-                                                                    .nextInt(
-                                                                            RAID_BABY_SKINS
-                                                                                    .length)]);
-                                });
-                if (baby != null && baby.isValid() && !baby.isDead()) {
-                    spawned++;
-                }
-            } catch (IllegalArgumentException exception) {
-                plugin.getLogger()
-                        .warning("Could not spawn a raid baby villager: " + exception.getMessage());
-            }
-        }
-        if (spawned < count) {
-            plugin.getLogger()
-                    .warning("Only " + spawned + " of " + count + " raid baby villagers spawned.");
-        }
+    /** Defers deaths in the same world until this raid has ended. */
+    boolean isActiveInWorld(UUID id) {
+        return active && id != null && id.equals(worldId);
     }
 
-    private static List<Location> findBabySpawnLocations(
-            World world, int bellX, int bellY, int bellZ) {
-        List<Location> locations = new ArrayList<>();
-        for (int radius = 0; radius <= BABY_SPAWN_RADIUS; radius++) {
-            for (int dx = -radius; dx <= radius; dx++) {
-                for (int dz = -radius; dz <= radius; dz++) {
-                    if (Math.max(Math.abs(dx), Math.abs(dz)) != radius) continue;
-                    if (dx * dx + dz * dz > BABY_SPAWN_RADIUS * BABY_SPAWN_RADIUS) continue;
-                    int x = bellX + dx, z = bellZ + dz;
-                    if (!world.isChunkLoaded(x >> 4, z >> 4)) continue;
-                    for (int i = 0; i <= 2 * BABY_SPAWN_RADIUS; i++) {
-                        int offset = i == 0 ? 0 : (i % 2 == 1 ? (i + 1) / 2 : -i / 2);
-                        if (dx * dx + dz * dz + offset * offset
-                                > BABY_SPAWN_RADIUS * BABY_SPAWN_RADIUS) continue;
-                        int y = bellY + offset;
-                        if (y <= world.getMinHeight() || y + 1 >= world.getMaxHeight()) continue;
-                        Block surface = world.getBlockAt(x, y - 1, z);
-                        Material material = surface.getType();
-                        if (material != Material.GRASS_BLOCK
-                                && material != Material.SAND
-                                && material != Material.PODZOL
-                                && material != Material.SNOW_BLOCK
-                                && material != Material.SNOW) continue;
-                        double spawnY = y;
-                        if (material == Material.SNOW) {
-                            if (!(surface.getBlockData() instanceof Snow snow)) continue;
-                            spawnY = y - 1 + snow.getLayers() / 8.0;
-                        }
-                        double heightFromBell = spawnY - bellY;
-                        if (dx * dx + dz * dz + heightFromBell * heightFromBell
-                                > BABY_SPAWN_RADIUS * BABY_SPAWN_RADIUS) continue;
-                        Block feet = world.getBlockAt(x, y, z);
-                        Block head = world.getBlockAt(x, y + 1, z);
-                        if (feet.getType() != Material.SNOW
-                                && feet.isPassable()
-                                && head.isPassable()
-                                && !feet.isLiquid()
-                                && !head.isLiquid()) {
-                            locations.add(new Location(world, x + 0.5, spawnY, z + 0.5));
-                            if (locations.size() >= 5) return locations;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        return locations;
+    void recordVillagerDeath(Villager villager) {
+        if (!isActiveInWorld(villager.getWorld().getUID())
+                || villager.getLocation().distanceSquared(bellLocation(villager.getWorld()))
+                        > VILLAGE_RADIUS * VILLAGE_RADIUS) return;
+        String path = ACTIVE + ".villagers-killed";
+        plugin.getConfig().set(path, plugin.getConfig().getInt(path, 0) + 1);
+        plugin.saveConfig();
     }
 
     private void savePendingWork() {
@@ -659,33 +547,6 @@ public final class Raid implements Listener {
                 pendingWaveKills.add(UUID.fromString(id));
             } catch (IllegalArgumentException ignored) {
                 plugin.getLogger().warning("Ignoring invalid saved raid raider ID.");
-            }
-        }
-    }
-
-    /** Migrate any old queued births once, without leaving a retry queue. */
-    private void spawnLegacyBirthsOnce() {
-        List<Map<?, ?>> oldBirths = plugin.getConfig().getMapList(BIRTHS_PATH);
-        if (oldBirths.isEmpty()) return;
-        plugin.getConfig().set(BIRTHS_PATH, null);
-        plugin.saveConfig();
-        for (Map<?, ?> row : oldBirths) {
-            try {
-                World world = Bukkit.getWorld(UUID.fromString(String.valueOf(row.get("world"))));
-                int x = ((Number) row.get("x")).intValue();
-                int y = ((Number) row.get("y")).intValue();
-                int z = ((Number) row.get("z")).intValue();
-                int remaining = ((Number) row.get("remaining")).intValue();
-                if (remaining < 1 || remaining > 5) throw new IllegalArgumentException();
-                if (world == null) {
-                    plugin.getLogger()
-                            .warning("Cannot spawn old raid babies: their world is unavailable.");
-                    continue;
-                }
-                world.getChunkAt(x >> 4, z >> 4);
-                spawnRaidBabies(world, x, y, z, remaining);
-            } catch (RuntimeException ignored) {
-                plugin.getLogger().warning("Ignoring invalid saved raid birth batch.");
             }
         }
     }

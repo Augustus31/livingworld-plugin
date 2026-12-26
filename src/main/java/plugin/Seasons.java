@@ -106,12 +106,18 @@ import javax.imageio.ImageIO;
 
 /** Seasonal foliage and ground effects for Paper 1.18.2, with per-chunk recovery records. */
 public final class Seasons implements Listener, CommandExecutor, TabCompleter {
-    private static final long SEASON_TICKS = 5000L;
+    private static final long SEASON_TICKS = 24000L;
+    // Fall decoration probabilities: cluster starts per eligible empty soil block.
+    private static final double DEAD_BUSH_CHANCE = 0.10;
+    private static final double AUTUMN_FUNGUS_CLUSTER_CHANCE = 0.0015;
+    private static final double AUTUMN_PUMPKIN_CLUSTER_CHANCE = 0.00075;
+    private static final double JACK_O_LANTERN_CHANCE = 0.05;
+    private static final int AUTUMN_MESA_MIN_Y = 100;
     private static final int GRADIENT_TOP_Y = 130;
     private static final double GRASS_CHANCE_LOW = 0.20, GRASS_CHANCE_HIGH = 0.50;
-    private static final double LEAF_SURVIVAL_LOW = 0.40, LEAF_SURVIVAL_HIGH = 0.16;
+    private static final double LEAF_SURVIVAL_LOW = 0.50, LEAF_SURVIVAL_HIGH = 0.16;
     private static final double TREE_CAP_SURVIVAL = 0.95;
-    private static final int PRESERVATION_RULES = 3;
+    private static final int PRESERVATION_RULES = 4;
     private static final int SURVIVAL_CENSUS_MAGIC = 0x53504333;
     // Compatibility only: ownership metadata written by the removed decorative overlays.
     private static final int LEGACY_OVERLAY_MAGIC = 0x53464331, LEGACY_OVERLAY_FLAG = 128;
@@ -161,6 +167,8 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
     private volatile boolean running;
     private volatile boolean enabled;
     private boolean restoringAll;
+    private boolean discardMaintenance;
+    private BukkitTask discardTask;
     private volatile long elapsed;
     private long ticks, generation;
 
@@ -198,9 +206,23 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
         activeSeasons = this;
         command.setExecutor(this);
         command.setTabCompleter(this);
+        PluginCommand snowzone = plugin.getCommand("snowzone");
+        if (snowzone != null) {
+            snowzone.setExecutor(this);
+            snowzone.setTabCompleter(this);
+            if (Bukkit.getPluginManager().getPermission("firstplugin.snowzone") == null)
+                Bukkit.getPluginManager()
+                        .addPermission(
+                                new org.bukkit.permissions.Permission(
+                                        "firstplugin.snowzone",
+                                        org.bukkit.permissions.PermissionDefault.OP));
+        } else
+            plugin.getLogger()
+                    .warning("Add snowzone to commands in plugin.yml to enable /snowzone.");
         Bukkit.getPluginManager().registerEvents(this, plugin);
         for (World world : Bukkit.getWorlds()) {
             for (Chunk chunk : world.getLoadedChunks()) {
+                snow.captureInitialSnow(chunk);
                 cleanupLegacyOnLoad(chunk);
                 snow.noteLoaded(chunk);
                 if (enabled && !admissions.ready(key(chunk))) continue;
@@ -220,6 +242,7 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
 
     public void shutdown() {
         if (!running) return;
+        snow.cancelProtectionSelection();
         if (enabled || !snow.ownedChunks.isEmpty()) {
             PluginCommand command = plugin.getCommand("season");
             if (command != null)
@@ -228,6 +251,7 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
         running = false;
         generation++;
         if (task != null) task.cancel();
+        if (discardTask != null) discardTask.cancel();
         HandlerList.unregisterAll(this);
         admissions.clear();
         snow.shutdown();
@@ -247,6 +271,8 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
 
     @Override
     public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
+        if (command.getName().equalsIgnoreCase("snowzone"))
+            return snow.protectCommand(sender, args);
         if (!command.getName().equalsIgnoreCase("season")) return false;
         if (!sender.hasPermission("firstplugin.season")) {
             sender.sendMessage("§cYou do not have permission to manage seasons.");
@@ -273,6 +299,15 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
             else showDiscards(sender, page);
             return true;
         }
+        if (args[0].equalsIgnoreCase("clearDiscards")
+                || args[0].equalsIgnoreCase("reloadDiscards")) {
+            if (args.length != 1) {
+                sender.sendMessage("§eUsage: /season " + args[0]);
+            } else {
+                startDiscardMaintenance(sender, args[0].equalsIgnoreCase("reloadDiscards"));
+            }
+            return true;
+        }
         if (args.length == 1) {
             Season target = null;
             try {
@@ -288,9 +323,13 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
                 || (!args[0].equalsIgnoreCase("enable") && !args[0].equalsIgnoreCase("disable"))) {
             sender.sendMessage(
                     "§eUsage: /season <summer|fall|winter|spring|enable|disable|status|discards"
-                            + " [page]>");
+                            + " [page]|clearDiscards|reloadDiscards>");
             return true;
         }
+        // Establish the first-load baseline before cleanup can change any snow.
+        for (World world : Bukkit.getWorlds())
+            for (Chunk chunk : world.getLoadedChunks()) snow.captureInitialSnow(chunk);
+        snow.finishInitialScans();
         // Invalidate background scans before restoring anything or restarting the calendar.
         admissions.clear();
         snow.resetAdmissions();
@@ -304,7 +343,7 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
         snow.calendarChanged();
         saveBlocking();
         sender.sendMessage(
-                "§eRestoring seasonal leaves and grass and removing seasonal flowers, including"
+                "§eRestoring seasonal leaves and grass and removing seasonal plants, including"
                         + " unloaded chunks...");
         int[] removedSnow = snow.cleanupOwned();
         int[] result = restoreAll();
@@ -332,7 +371,9 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
                         + ground.lastRestoredGrass
                         + " grass blocks; removed "
                         + ground.lastRemovedFlowers
-                        + " seasonal flowers.");
+                        + " seasonal flowers; removed "
+                        + ground.lastRemovedDecorations
+                        + " fall decorations.");
         if (ground.lastUnavailable != 0)
             sender.sendMessage(
                     "§eGround records in "
@@ -361,6 +402,7 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
     @Override
     public List<String> onTabComplete(
             CommandSender sender, Command command, String alias, String[] args) {
+        if (command.getName().equalsIgnoreCase("snowzone")) return List.of();
         if (!sender.hasPermission("firstplugin.season")) return List.of();
         if (args.length == 2 && args[0].equalsIgnoreCase("discards")) {
             String prefix = args[1];
@@ -375,9 +417,12 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
                         "enable",
                         "disable",
                         "status",
-                        "discards")
+                        "discards",
+                        "clearDiscards",
+                        "reloadDiscards")
                 .stream()
-                .filter(v -> v.startsWith(args[0].toLowerCase(java.util.Locale.ROOT)))
+                .filter(v -> v.toLowerCase(java.util.Locale.ROOT).startsWith(
+                        args[0].toLowerCase(java.util.Locale.ROOT)))
                 .toList();
     }
 
@@ -413,6 +458,139 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
                         + ". Seasons are enabled; this season has "
                         + SEASON_TICKS
                         + " ticks remaining.");
+    }
+
+    /** Process indexed chunks gradually so distant saved chunks are included. */
+    private void startDiscardMaintenance(CommandSender sender, boolean reload) {
+        if (discardTask != null) {
+            sender.sendMessage("§eA discard operation is already running.");
+            return;
+        }
+        // A scan made from an older snapshot must not reintroduce cleared records.
+        generation++;
+        scan = null;
+        scans.clear();
+        queuedScans.clear();
+        scannedLoaded.clear();
+        ArrayDeque<Key> pending = new ArrayDeque<>(indexed);
+        sender.sendMessage("§e" + (reload ? "Rechecking" : "Clearing")
+                + " discarded leaves in " + pending.size() + " saved chunks...");
+        final int[] totals = new int[4]; // examined, changed, still discarded, unavailable
+        discardTask = Bukkit.getScheduler().runTaskTimer(plugin, () -> {
+            Key key = pending.pollFirst();
+            if (key == null) {
+                discardTask.cancel();
+                discardTask = null;
+                saveBlocking();
+                sender.sendMessage("§aDiscard operation complete. Examined " + totals[0]
+                        + ", " + (reload ? "reinstated " : "cleared ") + totals[1]
+                        + ", still discarded " + totals[2] + ".");
+                if (totals[3] != 0) sender.sendMessage("§eSkipped " + totals[3]
+                        + " chunks that could not be processed. Check the server log for details.");
+                return;
+            }
+            World world = Bukkit.getWorld(key.world);
+            if (world == null) { totals[3]++; return; }
+            boolean previousRestore = restoringAll;
+            boolean previousBuilding = buildingSurvival;
+            restoringAll = true;
+            discardMaintenance = true;
+            buildingSurvival = true;
+            try {
+                // Both the original anchor and any six-block support path fit in this halo.
+                if (reload) {
+                    for (int dx = -1; dx <= 1; dx++)
+                        for (int dz = -1; dz <= 1; dz++)
+                            world.getChunkAt(key.x + dx, key.z + dz);
+                }
+                Chunk chunk = world.getChunkAt(key.x, key.z);
+                Canopy canopy = load(chunk);
+                if (canopy == null) return;
+                int before = 0;
+                for (byte flag : canopy.flags) if ((flag & INVALID) != 0) before++;
+                totals[0] += before;
+                if (before == 0) return;
+                if (reload) {
+                    int recovered = 0;
+                    for (int i = 0; i < canopy.size(); i++) {
+                        if ((canopy.flags[i] & INVALID) != 0 && recheckDiscard(chunk, canopy, i))
+                            recovered++;
+                    }
+                    totals[1] += recovered;
+                    totals[2] += before - recovered;
+                    if (recovered > 0) {
+                        // Rebuild the preservation census for this chunk and cached neighbors.
+                        for (int dx = -1; dx <= 1; dx++)
+                            for (int dz = -1; dz <= 1; dz++) {
+                                Canopy neighbor = cache.get(new Key(key.world, key.x + dx, key.z + dz));
+                                if (neighbor != null) {
+                                    neighbor.preservationPolicy = 0;
+                                    neighbor.dirty = true;
+                                }
+                            }
+                        buildingSurvival = false;
+                        applyPreservation(key, canopy, true);
+                    }
+                } else {
+                    canopy = withoutDiscarded(canopy);
+                    put(key, canopy);
+                    totals[1] += before;
+                }
+                if (canopy.dirty) flush(chunk, canopy);
+            } catch (RuntimeException ex) {
+                totals[3]++;
+                plugin.getLogger().log(Level.SEVERE, "Could not process discarded leaves in " + key, ex);
+            } finally {
+                buildingSurvival = previousBuilding;
+                discardMaintenance = false;
+                restoringAll = previousRestore;
+            }
+        }, 1L, 1L);
+    }
+
+    /** A valid leaf needs its original log and an uninterrupted leaf path to a log. */
+    private boolean recheckDiscard(Chunk chunk, Canopy c, int i) {
+        Block leaf = block(chunk, c, i);
+        Block supporting = anchor(leaf, c.offsets[i], false);
+        if (supporting == null
+                || supporting.getType() != Material.valueOf(c.logTypes[c.logIds[i] & 0xffff]))
+            return false;
+        boolean present = leaf.getBlockData() instanceof Leaves current
+                && !current.isPersistent() && current.getMaterial() == c.data(i).getMaterial();
+        DiscardInfo info = c.discards.get(c.positions[i]);
+        // These two reasons are emitted while a seasonally removed leaf was being restored.
+        // Other air blocks may have been intentionally broken by a player.
+        boolean formerlyRemoved = info != null
+                && (info.reason.equals("Supporting log was missing or changed")
+                        || info.reason.equals("Restoration space was occupied")
+                        || (observedOverlay(info.leaf)
+                                && !info.reason.toLowerCase(Locale.ROOT).contains("supporting log")));
+        if (!present && !(formerlyRemoved && canRegrowInto(leaf))) return false;
+        if (supportDistance(leaf, false) > 6) return false;
+        c.flags[i] = (byte) (c.flags[i] & ~INVALID);
+        if (!present) c.flags[i] |= REMOVED;
+        c.discards.remove(c.positions[i]);
+        c.preservationPolicy = 0;
+        c.dirty = true;
+        return true;
+    }
+
+    /** Drop only invalid rows, preserving all active leaf and restoration records. */
+    private static Canopy withoutDiscarded(Canopy original) {
+        List<Row> retained = new ArrayList<>();
+        for (int i = 0; i < original.size(); i++)
+            if ((original.flags[i] & INVALID) == 0) retained.add(original.row(i));
+        Canopy cleaned = Canopy.fromRows(original.minY, retained);
+        cleaned.preservationSeed = original.preservationSeed;
+        cleaned.preservationPolicy = original.preservationPolicy;
+        for (int i = 0; i < cleaned.size(); i++) {
+            int old = Arrays.binarySearch(original.positions, cleaned.positions[i]);
+            cleaned.survivalChances[i] = original.survivalChances[old];
+            Material overlay = original.legacyOverlays.get(cleaned.positions[i]);
+            if (overlay != null) cleaned.legacyOverlays.put(cleaned.positions[i], overlay);
+        }
+        cleaned.dirty = true;
+        return cleaned;
     }
 
     private void showDiscards(CommandSender sender, int page) {
@@ -550,7 +728,8 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
                             case SUMMER -> "full foliage";
                             case FALL -> "gradually shedding leaves";
                             case WINTER ->
-                                    "oak/birch foliage shed except the year-round preserved set";
+                                    "oak/birch/dark oak foliage shed except the year-round"
+                                            + " preserved set";
                             case SPRING -> "gradually regrowing leaves";
                         };
         sender.sendMessage(
@@ -573,7 +752,7 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
                         + (enabled ? ")." : "; paused)."));
         sender.sendMessage("§eLeaf target: §f" + target + ".");
         sender.sendMessage(
-                "§eKnown eligible oak/birch leaves: §f"
+                "§eKnown eligible oak/birch/dark oak leaves: §f"
                         + knownEligible
                         + "§e; current-year selections catalogued: §f"
                         + allocatedPreserved
@@ -595,7 +774,8 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
                         + " Unloaded chunks adopt the current draw when loaded.");
 
         sender.sendMessage(
-                "§7Only nonpersistent oak and birch leaves shed; other leaves are protected.");
+                "§7Only nonpersistent oak, birch, and dark oak leaves shed; other leaves are"
+                        + " protected.");
         sender.sendMessage(
                 "§7Fall shedding finishes by tick "
                         + (long) (SEASON_TICKS * FALL_FINISH_FRACTION)
@@ -1268,7 +1448,7 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
         }
         migrateLegacyOverlays(chunk, c);
         indexed.add(key);
-        if (!enabled || restoringAll || buildingSurvival || admissions.ready(key))
+        if (!discardMaintenance && (!enabled || restoringAll || buildingSurvival || admissions.ready(key)))
             recoverOverlayDiscards(chunk, c);
         if (!buildingSurvival && (!enabled || restoringAll || admissions.ready(key)))
             applyPreservation(key, c);
@@ -1341,7 +1521,7 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
                     boolean space =
                             current instanceof Leaves
                                     || (c.legacyOverlays.get(c.positions[i]) == b.getType())
-                                    || isTemporaryOverlay(b.getType())
+                                    || isLeafOverlay(b)
                                     || ((c.flags[i] & REMOVED) != 0 && b.getType().isAir());
                     SurvivalLeaf leaf =
                             new SurvivalLeaf(
@@ -1444,7 +1624,8 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
                 if (other.getBlockData() instanceof Leaves l
                         && (l.isPersistent()
                                 || (other.getType() != Material.OAK_LEAVES
-                                        && other.getType() != Material.BIRCH_LEAVES))
+                                        && other.getType() != Material.BIRCH_LEAVES
+                                        && other.getType() != Material.DARK_OAK_LEAVES))
                         && supportDistance(other, false) < distance) {
                     leaf.support = 1;
                     return true;
@@ -1695,6 +1876,14 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
         };
     }
 
+    private boolean isLeafOverlay(Block block) {
+        return isTemporaryOverlay(block.getType()) || ground.ownsDecoration(block);
+    }
+
+    private boolean canRegrowInto(Block block) {
+        return canRegrowInto(block.getType()) || ground.ownsDecoration(block);
+    }
+
     private static boolean isFlowerOverlay(Material type) {
         return Tag.SMALL_FLOWERS.isTagged(type) || Tag.TALL_FLOWERS.isTagged(type);
     }
@@ -1716,9 +1905,13 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
     }
 
     private void rememberLeafOverlay(Block block) {
-        if (!enabled || !isTemporaryOverlay(block.getType())) return;
+        rememberLeafOverlay(block, false);
+    }
+
+    private void rememberLeafOverlay(Block block, boolean force) {
+        if (!enabled || !isLeafOverlay(block)) return;
         Key key = key(block.getChunk());
-        if (!snow.allowed.contains(key) && !admissions.ready(key)) return;
+        if (!force && !snow.allowed.contains(key) && !admissions.ready(key)) return;
         Canopy c = load(block.getChunk());
         if (c == null) return;
         int i = c.index(block);
@@ -1748,12 +1941,12 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
         DiscardInfo info = c.discards.get(c.positions[i]);
         boolean eligible =
                 info == null
-                        ? isTemporaryOverlay(block.getType())
+                        ? isLeafOverlay(block)
                         : observedOverlay(info.leaf)
                                 && !info.reason
                                         .toLowerCase(java.util.Locale.ROOT)
                                         .contains("supporting log");
-        if (!eligible || !canRegrowInto(block.getType())) return false;
+        if (!eligible || !canRegrowInto(block)) return false;
         c.flags[i] = (byte) ((c.flags[i] & ~INVALID) | REMOVED);
         c.discards.remove(c.positions[i]);
         c.dirty = true;
@@ -1818,7 +2011,7 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
         boolean removed = (c.flags[i] & REMOVED) != 0;
         if (!removed) {
             BlockData current = block.getBlockData();
-            if (isTemporaryOverlay(current.getMaterial())) {
+            if (isLeafOverlay(block)) {
                 c.flags[i] |= REMOVED;
                 c.dirty = true;
                 removed = true;
@@ -1858,7 +2051,7 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
             invalidate(c, i, block, "Supporting log was missing or changed");
             return false;
         }
-        if (!canRegrowInto(block.getType())) {
+        if (!canRegrowInto(block)) {
             invalidate(c, i, block, "Restoration space was occupied");
             return false;
         }
@@ -1866,10 +2059,8 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
         if (support > 6) return false;
         Leaves restored = (Leaves) c.data(i).clone();
         restored.setDistance(support);
-        if (isFlowerOverlay(block.getType())) {
-            removeFlowerCompanion(block);
-            ground.edited(block);
-        }
+        if (isFlowerOverlay(block.getType())) removeFlowerCompanion(block);
+        if (isFlowerOverlay(block.getType()) || ground.ownsDecoration(block)) ground.edited(block);
         snow.forget(block);
         block.setBlockData(restored, true);
         c.flags[i] &= ~REMOVED;
@@ -2095,10 +2286,12 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
     @EventHandler(priority = EventPriority.MONITOR)
     public void onChunkLoad(ChunkLoadEvent e) {
         if (e.getWorld().getEnvironment() != World.Environment.NORMAL) return;
-        cleanupLegacyOnLoad(e.getChunk());
         snow.unload(key(e.getChunk()));
+        snow.captureInitialSnow(e.getChunk());
+        cleanupLegacyOnLoad(e.getChunk());
         admissions.forget(key(e.getChunk()));
         snow.noteLoaded(e.getChunk());
+        if (snow.summerClearWindow()) snow.clearSummerChunk(e.getChunk());
         if (enabled && !admissions.ready(key(e.getChunk()))) return;
         Canopy c = load(e.getChunk());
         snow.discover(e.getChunk());
@@ -2110,6 +2303,7 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void onChunkUnload(ChunkUnloadEvent e) {
+        snow.finishInitialScan(e.getChunk());
         admissions.forget(key(e.getChunk()));
         snow.unload(key(e.getChunk()));
         ground.unload(e.getChunk());
@@ -2145,6 +2339,9 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
     }
 
     private void edited(Block b, String reason) {
+        boolean temporary = isLeafOverlay(b);
+        snow.unprotect(b);
+        if (temporary) rememberLeafOverlay(b);
         snow.disown(b);
         ground.edited(b);
         snow.changed(b);
@@ -2152,7 +2349,7 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
         if (c == null) return;
         int i = c.index(b);
         if (i >= 0) {
-            if (isTemporaryOverlay(b.getType())) {
+            if (temporary) {
                 if ((c.flags[i] & INVALID) == 0 || recoverOverlayDiscard(c, i, b)) {
                     c.flags[i] |= REMOVED;
                     c.dirty = true;
@@ -2498,9 +2695,10 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
         private static final double FINISH = 0.85;
         private static final int CLUSTER_SIZE = 12;
         private static final double FLOWER_DENSITY = 0.325, FLOWER_VARIANT_CHANCE = 0.10;
-        private static final int GROUND_RULES = 2,
+        private static final int GROUND_RULES = 4,
                 FLOWER_RULES = 3,
                 PATCH_POLICY_MAGIC = 0x53475032;
+        private static final int DECOR_RULES = 2, PATCH_DECOR_MAGIC = 0x53475033;
         private final NamespacedKey dataKey = new NamespacedKey(plugin, "season_ground_records_v1");
         private final Set<Key> index = new LinkedHashSet<>();
         private final Map<Key, GroundPatch> patches = new HashMap<>();
@@ -2508,12 +2706,13 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
         private final Set<Key> queued = new HashSet<>();
         private Key scanning;
         private long seed = newPreservationSeed(), scanSerial;
-        private int lastRestoredGrass, lastRemovedFlowers, lastUnavailable;
+        private int lastRestoredGrass, lastRemovedFlowers, lastRemovedDecorations, lastUnavailable;
         private final Set<Biome> autumnBiomes =
                 EnumSet.of(
                         Biome.PLAINS,
                         Biome.SUNFLOWER_PLAINS,
                         Biome.FOREST,
+                        Biome.DARK_FOREST,
                         Biome.OLD_GROWTH_BIRCH_FOREST,
                         Biome.BIRCH_FOREST);
         private final Set<Biome> flowerBiomes =
@@ -2587,7 +2786,10 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
             if (!enabled || !nearPlayer(key(chunk))) return;
             boolean need =
                     autumn()
-                            ? p.grassEpoch != epoch(false) || p.grassPolicy != GROUND_RULES
+                            ? p.grassEpoch != epoch(false)
+                                    || p.grassPolicy != GROUND_RULES
+                                    || p.decorEpoch != epoch(false)
+                                    || p.decorPolicy != DECOR_RULES
                             : season() == Season.SPRING
                                     && (p.flowerEpoch != epoch(true)
                                             || p.flowerPolicy != FLOWER_RULES);
@@ -2613,8 +2815,9 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
             patches.put(key, p);
             todo.remove(key);
             todo.addLast(key);
-            if (bytes != null && (!p.grass.isEmpty() || !p.flowers.isEmpty()) && index.add(key))
-                saveAsync(null);
+            if (bytes != null
+                    && (!p.grass.isEmpty() || !p.flowers.isEmpty() || !p.decorations.isEmpty())
+                    && index.add(key)) saveAsync(null);
             return p;
         }
 
@@ -2651,6 +2854,7 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
                 if (!desired) {
                     r.state = 2;
                     p.dirty = true;
+                    removeBush(chunk, p, r.position + 256);
                     block.setBlockData(Bukkit.createBlockData(r.original), true);
                     return true;
                 }
@@ -2673,10 +2877,11 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
                 if (desired
                         && autumn()
                         && autumnBiomes.contains(block.getBiome())
-                        && block.getRelative(0, 1, 0).getType().isAir()) {
+                        && grassSpace(block.getRelative(0, 1, 0).getType())) {
                     r.state = 1;
                     p.dirty = true;
                     block.setType(Material.COARSE_DIRT, true);
+                    maybeDeadBush(chunk, p, r);
                     return true;
                 }
                 if (season() == Season.SPRING) {
@@ -2684,6 +2889,329 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
                     p.dirty = true;
                 }
             }
+            return false;
+        }
+
+        private boolean grassSpace(Material type) {
+            return type.isAir() || type == Material.PUMPKIN || type == Material.JACK_O_LANTERN;
+        }
+
+        private boolean autumnSoil(Material type) {
+            return type == Material.GRASS_BLOCK
+                    || type == Material.COARSE_DIRT
+                    || type == Material.PODZOL;
+        }
+
+        private boolean forest(Biome biome) {
+            String name = biome.name();
+            return name.contains("FOREST")
+                    || name.contains("TAIGA")
+                    || name.contains("JUNGLE")
+                    || biome == Biome.GROVE;
+        }
+
+        private boolean pumpkinBiome(Biome biome, int y) {
+            if (biome == Biome.DARK_FOREST) return true;
+            if (forest(biome)) return false;
+            return switch (biome) {
+                case PLAINS,
+                                SUNFLOWER_PLAINS,
+                                SNOWY_PLAINS,
+                                SAVANNA,
+                                SAVANNA_PLATEAU,
+                                WINDSWEPT_SAVANNA,
+                                WINDSWEPT_HILLS,
+                                WINDSWEPT_GRAVELLY_HILLS,
+                                MEADOW,
+                                SNOWY_SLOPES,
+                                FROZEN_PEAKS,
+                                JAGGED_PEAKS,
+                                STONY_PEAKS ->
+                        true;
+                case BADLANDS, ERODED_BADLANDS, WOODED_BADLANDS -> y >= AUTUMN_MESA_MIN_Y;
+                default -> false;
+            };
+        }
+
+        private void maybeDeadBush(Chunk chunk, GroundPatch p, GroundGrass grass) {
+            int position = grass.position + 256;
+            if (rank(key(chunk), position, p.grassEpoch ^ 0x4465616442757368L) >= DEAD_BUSH_CHANCE)
+                return;
+            // A planned cluster takes priority, and harvested plants are never regenerated.
+            for (GroundDecoration r : p.decorations) if (r.position == position) return;
+            Block block = at(chunk, p, position);
+            BlockData data = Material.DEAD_BUSH.createBlockData();
+            if (!block.getType().isAir() || !block.canPlace(data)) return;
+            if (p.decorEpoch == 0) p.decorEpoch = p.grassEpoch;
+            p.decorations.add(new GroundDecoration(position, Material.DEAD_BUSH, position, 1));
+            p.dirty = true;
+            block.setBlockData(data, false);
+            rememberLeafOverlay(block);
+        }
+
+        private void removeDecorationBlock(Block block) {
+            rememberLeafOverlay(block);
+            // Snow resting on a temporary pumpkin must not be left floating after it vanishes.
+            Block above = block.getRelative(0, 1, 0);
+            if (above.getType() == Material.SNOW) {
+                rememberLeafOverlay(above);
+                snow.forget(above);
+                above.setType(Material.AIR, false);
+            }
+            block.setType(Material.AIR, false);
+        }
+
+        private void removeBush(Chunk chunk, GroundPatch p, int position) {
+            for (GroundDecoration r : p.decorations) {
+                if (r.position != position || r.type != Material.DEAD_BUSH || r.state == 2)
+                    continue;
+                Block block = at(chunk, p, position);
+                if (block.getType() == r.type) {
+                    removeDecorationBlock(block);
+                    lastRemovedDecorations++;
+                }
+                r.state = 2;
+                p.dirty = true;
+            }
+        }
+
+        private boolean decorationStep(
+                Chunk chunk, GroundPatch p, GroundDecoration r, boolean restore) {
+            if (r.state == 2) return false;
+            Block block = at(chunk, p, r.position);
+            if (r.state == 0 && block.getType() == r.type) {
+                r.state = 1; // Recover a chunk saved between journal reservation and placement.
+                p.dirty = true;
+            }
+            double progress = (double) (elapsed % SEASON_TICKS) / SEASON_TICKS;
+            boolean keep =
+                    enabled
+                            && !restore
+                            && (r.type == Material.DEAD_BUSH
+                                    ? ownsCoarse(p, r.position - 256)
+                                    : p.decorEpoch == epoch(false)
+                                            && (season() == Season.FALL
+                                                    || season() == Season.WINTER
+                                                            && !due(
+                                                                    key(chunk),
+                                                                    r.position,
+                                                                    p.decorEpoch
+                                                                            ^ 0x57696e7465724465L,
+                                                                    progress)));
+            if (r.state == 1) {
+                if (block.getType() != r.type) {
+                    r.state = 2;
+                    p.dirty = true;
+                    return false;
+                }
+                if (keep) return false;
+                removeDecorationBlock(block);
+                r.state = 2;
+                p.dirty = true;
+                return true;
+            }
+            if (!keep || season() != Season.FALL) {
+                r.state = 2;
+                p.dirty = true;
+                return false;
+            }
+            // Members of a cluster share a growth deadline; winter fading is per plant.
+            if (!due(key(chunk), r.group, p.decorEpoch ^ 0x417574756d6e4772L, progress))
+                return false;
+            Block support = block.getRelative(0, -1, 0);
+            boolean biome =
+                    r.type == Material.CRIMSON_FUNGUS
+                            ? forest(support.getBiome())
+                            : pumpkinBiome(support.getBiome(), support.getY());
+            BlockData data = r.type.createBlockData();
+            if (!block.getType().isAir()
+                    || !autumnSoil(support.getType())
+                    || !biome
+                    || !block.canPlace(data)) {
+                r.state = 2;
+                p.dirty = true;
+                return false;
+            }
+            if (data instanceof org.bukkit.block.data.Directional direction) {
+                org.bukkit.block.BlockFace[] faces = {
+                    org.bukkit.block.BlockFace.NORTH,
+                    org.bukkit.block.BlockFace.EAST,
+                    org.bukkit.block.BlockFace.SOUTH,
+                    org.bukkit.block.BlockFace.WEST
+                };
+                direction.setFacing(
+                        faces[
+                                (int)
+                                        (rank(
+                                                        key(chunk),
+                                                        r.position,
+                                                        p.decorEpoch ^ 0x466163696e67L)
+                                                * faces.length)]);
+            }
+            r.state = 1;
+            p.dirty = true;
+            block.setBlockData(data, true);
+            rememberLeafOverlay(block);
+            return true;
+        }
+
+        private boolean ownsDecoration(Block block) {
+            Material type = block.getType();
+            if (!decorationType(type)) return false;
+            GroundPatch p = load(block.getChunk());
+            int position =
+                    ((block.getY() - p.minY) << 8)
+                            | ((block.getZ() & 15) << 4)
+                            | (block.getX() & 15);
+            for (GroundDecoration r : p.decorations)
+                if (r.position == position && r.type == type && r.state == 1) return true;
+            return false;
+        }
+
+        private boolean decorationType(Material type) {
+            return type == Material.DEAD_BUSH
+                    || type == Material.CRIMSON_FUNGUS
+                    || type == Material.PUMPKIN
+                    || type == Material.JACK_O_LANTERN;
+        }
+
+        private boolean validDecoration(Chunk chunk, GroundPatch p, GroundDecoration r) {
+            Block b = at(chunk, p, r.position), support = b.getRelative(0, -1, 0);
+            return b.getType().isAir()
+                    && autumnSoil(support.getType())
+                    && (r.type == Material.CRIMSON_FUNGUS
+                            ? forest(support.getBiome())
+                            : pumpkinBiome(support.getBiome(), support.getY()));
+        }
+
+        private void planDecorations(
+                Key key, Chunk chunk, GroundPatch built, long token, Set<Integer> existing) {
+            Set<Integer> fungusSites = new HashSet<>(), pumpkinSites = new HashSet<>();
+            for (int position : built.autumnSites) {
+                if (existing.contains(position)) continue;
+                Block b = at(chunk, built, position), support = b.getRelative(0, -1, 0);
+                if (!b.getType().isAir() || !autumnSoil(support.getType())) continue;
+                if (forest(support.getBiome())) fungusSites.add(position);
+                if (pumpkinBiome(support.getBiome(), support.getY())) pumpkinSites.add(position);
+            }
+            Set<Integer> occupied = new HashSet<>(existing);
+            // Stable position order makes chunk unload/reload unable to reroll clusters.
+            for (int origin : built.autumnSites) {
+                if (occupied.contains(origin) || touchesDecoration(origin, occupied)) continue;
+                boolean fungus = fungusSites.contains(origin),
+                        pumpkin = pumpkinSites.contains(origin);
+                double roll = rank(key, origin, token ^ 0x436c757374657253L);
+                Material type;
+                if (fungus && roll < AUTUMN_FUNGUS_CLUSTER_CHANCE) type = Material.CRIMSON_FUNGUS;
+                else if (pumpkin
+                        && roll
+                                < (fungus ? AUTUMN_FUNGUS_CLUSTER_CHANCE : 0)
+                                        + AUTUMN_PUMPKIN_CLUSTER_CHANCE) type = Material.PUMPKIN;
+                else continue;
+                long hash =
+                        mix(
+                                token
+                                        ^ key.world.getMostSignificantBits()
+                                        ^ key.world.getLeastSignificantBits()
+                                        ^ pack(
+                                                (key.x << 4) + (origin & 15),
+                                                built.minY + (origin >>> 8),
+                                                (key.z << 4) + ((origin >>> 4) & 15)));
+                SplittableRandom random = new SplittableRandom(hash);
+                int wanted =
+                        type == Material.CRIMSON_FUNGUS
+                                ? random.nextInt(1, 4)
+                                : random.nextInt(2, 11);
+                List<Integer> cluster = new ArrayList<>(), frontier = new ArrayList<>();
+                Set<Integer> visited = new HashSet<>();
+                frontier.add(origin);
+                visited.add(origin);
+                if (type == Material.PUMPKIN) {
+                    cluster.addAll(spacedPumpkins(origin, pumpkinSites, occupied, wanted, random));
+                    frontier.clear();
+                }
+                while (!frontier.isEmpty() && cluster.size() < wanted) {
+                    int pick = random.nextInt(frontier.size());
+                    int point = frontier.remove(pick);
+                    if (!fungusSites.contains(point) || touchesDecoration(point, occupied))
+                        continue;
+                    cluster.add(point);
+                    int xx = point & 15, zz = (point >>> 4) & 15, yy = point >>> 8;
+                    for (int[] d : new int[][] {{1, 0}, {-1, 0}, {0, 1}, {0, -1}})
+                        for (int dy = -1; dy <= 1; dy++) {
+                            int x = xx + d[0], z = zz + d[1], y = yy + dy;
+                            if (x < 0
+                                    || x > 15
+                                    || z < 0
+                                    || z > 15
+                                    || y < 0
+                                    || Math.abs(x - (origin & 15)) > 4
+                                    || Math.abs(z - ((origin >>> 4) & 15)) > 4) continue;
+                            int next = (y << 8) | (z << 4) | x;
+                            if (fungusSites.contains(next) && visited.add(next)) frontier.add(next);
+                        }
+                }
+                if (cluster.size() < (type == Material.CRIMSON_FUNGUS ? 1 : 2)) continue;
+                for (int point : cluster) {
+                    Material chosen = type;
+                    if (type == Material.PUMPKIN
+                            && rank(key, point, token ^ 0x4a61636b734c6974L)
+                                    < JACK_O_LANTERN_CHANCE) chosen = Material.JACK_O_LANTERN;
+                    built.decorations.add(new GroundDecoration(point, chosen, origin, 0));
+                    occupied.add(point);
+                }
+            }
+        }
+
+        private List<Integer> spacedPumpkins(
+                int origin,
+                Set<Integer> sites,
+                Set<Integer> occupied,
+                int wanted,
+                SplittableRandom random) {
+            List<Integer> cluster = new ArrayList<>(), candidates = new ArrayList<>();
+            int x = origin & 15, z = (origin >>> 4) & 15, y = origin >>> 8;
+            if (!hasPumpkinGap(origin, occupied)) return cluster;
+            cluster.add(origin);
+            for (int point : sites) {
+                if (point == origin) continue;
+                if (Math.abs((point & 15) - x) <= 4
+                        && Math.abs(((point >>> 4) & 15) - z) <= 4
+                        && Math.abs((point >>> 8) - y) <= 2) candidates.add(point);
+            }
+            // Sort before shuffling so the saved yearly plan does not depend on map iteration.
+            candidates.sort(Integer::compareTo);
+            for (int i = candidates.size() - 1; i > 0; i--)
+                java.util.Collections.swap(candidates, i, random.nextInt(i + 1));
+            for (int point : candidates) {
+                if (cluster.size() == wanted) break;
+                if (hasPumpkinGap(point, cluster) && hasPumpkinGap(point, occupied))
+                    cluster.add(point);
+            }
+            return cluster;
+        }
+
+        private boolean hasPumpkinGap(int position, java.util.Collection<Integer> occupied) {
+            int x = position & 15, z = (position >>> 4) & 15;
+            for (int other : occupied)
+                if (Math.abs((other & 15) - x) <= 1 && Math.abs(((other >>> 4) & 15) - z) <= 1)
+                    return false;
+            return true;
+        }
+
+        private boolean touchesDecoration(int position, Set<Integer> occupied) {
+            int x = position & 15, z = (position >>> 4) & 15, y = position >>> 8;
+            for (int dx = -1; dx <= 1; dx++)
+                for (int dz = -1; dz <= 1; dz++)
+                    for (int dy = -1; dy <= 1; dy++) {
+                        int xx = x + dx, zz = z + dz, yy = y + dy;
+                        if (xx >= 0
+                                && xx < 16
+                                && zz >= 0
+                                && zz < 16
+                                && yy >= 0
+                                && occupied.contains((yy << 8) | (zz << 4) | xx)) return true;
+                    }
             return false;
         }
 
@@ -2707,7 +3235,9 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
                 r.state = 1;
                 p.dirty = true;
             }
-            // Snow cannot invalidate a flower we still own, even if it appeared after planting.
+            // Baseline and snowzone layers take priority over new and returning flowers.
+            if (keep && isSnowOverlay(block.getType()) && snow.protectedSnow(block)) return false;
+            // Other snow cannot invalidate a flower we still own after planting.
             boolean reclaimSnow = r.state == 1 && keep && isSnowOverlay(block.getType());
             if (r.state == 1 && !reclaimSnow) {
                 if (block.getType() != r.type) {
@@ -2793,7 +3323,7 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
                     todo.addLast(key);
                     continue;
                 }
-                int size = p.grass.size() + p.flowers.size();
+                int size = p.grass.size() + p.flowers.size() + p.decorations.size();
                 for (int j = 0;
                         j < Math.min(size, 96)
                                 && checks < CHECKS
@@ -2806,8 +3336,18 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
                     boolean changed =
                             i < p.grass.size()
                                     ? grassStep(chunk, p, p.grass.get(i), false)
-                                    : flowerStep(
-                                            chunk, p, p.flowers.get(i - p.grass.size()), false);
+                                    : i < p.grass.size() + p.flowers.size()
+                                            ? flowerStep(
+                                                    chunk,
+                                                    p,
+                                                    p.flowers.get(i - p.grass.size()),
+                                                    false)
+                                            : decorationStep(
+                                                    chunk,
+                                                    p,
+                                                    p.decorations.get(
+                                                            i - p.grass.size() - p.flowers.size()),
+                                                    false);
                     if (changed) changes++;
                 }
                 if (p.dirty) flush(chunk, p);
@@ -2832,7 +3372,9 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
                         || ((spring ? p.flowerEpoch : p.grassEpoch) == epoch(spring)
                                 && (spring
                                         ? p.flowerPolicy == FLOWER_RULES
-                                        : p.grassPolicy == GROUND_RULES))) continue;
+                                        : p.grassPolicy == GROUND_RULES
+                                                && p.decorEpoch == epoch(false)
+                                                && p.decorPolicy == DECOR_RULES))) continue;
                 // A policy upgrade must not regrow flowers already harvested this spring.
                 Set<Integer> releasedFlowers = new HashSet<>();
                 if (spring && p.flowerEpoch == epoch(true))
@@ -2845,6 +3387,12 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
                 for (GroundFlower r : p.flowers)
                     if (!spring || p.flowerEpoch != epoch(true) || p.flowerPolicy != FLOWER_RULES)
                         flowerStep(chunk, p, r, true);
+                for (GroundDecoration r : p.decorations)
+                    if (p.decorEpoch != epoch(false) || (spring && r.type != Material.DEAD_BUSH))
+                        decorationStep(chunk, p, r, true);
+                Set<Integer> existingDecor = new HashSet<>();
+                if (p.decorEpoch == epoch(false))
+                    for (GroundDecoration r : p.decorations) existingDecor.add(r.position);
                 if (p.dirty) flush(chunk, p);
                 Set<Integer> coarse = new HashSet<>();
                 for (GroundGrass r : p.grass) if (r.state == 1) coarse.add(r.position);
@@ -2889,9 +3437,9 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
                                                                         built,
                                                                         r.position);
                                                         return b.getType() != Material.GRASS_BLOCK
-                                                                || !b.getRelative(0, 1, 0)
-                                                                        .getType()
-                                                                        .isAir()
+                                                                || !grassSpace(
+                                                                        b.getRelative(0, 1, 0)
+                                                                                .getType())
                                                                 || !autumnBiomes.contains(
                                                                         b.getBiome());
                                                     });
@@ -2919,6 +3467,13 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
                                                                                     r.position)
                                                                             .getRelative(0, -1, 0)
                                                                             .getBiome()));
+                                            if (!spring)
+                                                planDecorations(
+                                                        key,
+                                                        candidateChunk,
+                                                        built,
+                                                        token,
+                                                        existingDecor);
                                             Runnable install =
                                                     () -> {
                                                         if (serial != scanSerial) return;
@@ -2940,9 +3495,9 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
                                                         for (GroundGrass r : built.grass) {
                                                             Block b = at(live, built, r.position);
                                                             if (b.getType() != Material.GRASS_BLOCK
-                                                                    || !b.getRelative(0, 1, 0)
-                                                                            .getType()
-                                                                            .isAir()
+                                                                    || !grassSpace(
+                                                                            b.getRelative(0, 1, 0)
+                                                                                    .getType())
                                                                     || !autumnBiomes.contains(
                                                                             b.getBiome()))
                                                                 r.state = 2;
@@ -2965,12 +3520,21 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
                                                                                                     - 256))))
                                                                 r.state = 2;
                                                         }
+                                                        for (GroundDecoration r : built.decorations)
+                                                            if (!validDecoration(live, built, r))
+                                                                r.state = 2;
                                                         if (spring) {
                                                             current.flowers.clear();
                                                             current.flowers.addAll(built.flowers);
                                                             current.flowerEpoch = token;
                                                             current.flowerPolicy = FLOWER_RULES;
                                                         } else {
+                                                            if (current.decorEpoch != token)
+                                                                current.decorations.clear();
+                                                            current.decorations.addAll(
+                                                                    built.decorations);
+                                                            current.decorEpoch = token;
+                                                            current.decorPolicy = DECOR_RULES;
                                                             current.grass.clear();
                                                             current.grass.addAll(built.grass);
                                                             current.grassEpoch = token;
@@ -2984,7 +3548,9 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
                                                                 world.getChunkAt(key.x, key.z),
                                                                 current);
                                                     };
-                                            if ((!built.grass.isEmpty() || !built.flowers.isEmpty())
+                                            if ((!built.grass.isEmpty()
+                                                            || !built.flowers.isEmpty()
+                                                            || !built.decorations.isEmpty())
                                                     && index.add(key))
                                                 saveAsync(
                                                         install,
@@ -3024,12 +3590,14 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
                     for (int z = 0; z < 16; z++) {
                         Material type = snapshot.getBlockType(x, y, z);
                         int position = ((y - minY) << 8) | (z << 4) | x;
+                        Material above = snapshot.getBlockType(x, y + 1, z);
+                        if (!spring && autumnSoil(type) && above.isAir())
+                            p.autumnSites.add(position + 256);
                         if (type != Material.GRASS_BLOCK
                                 && !(spring
                                         && type == Material.COARSE_DIRT
                                         && coarse.contains(position))) continue;
-                        Material above = snapshot.getBlockType(x, y + 1, z);
-                        if (spring ? !isFlowerSpace(above) : !above.isAir()) continue;
+                        if (spring ? !isFlowerSpace(above) : !grassSpace(above)) continue;
                         if (!spring) {
                             p.grass.add(
                                     new GroundGrass(
@@ -3107,6 +3675,16 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
                     out.writeInt(PATCH_POLICY_MAGIC);
                     out.writeInt(p.grassPolicy);
                     out.writeInt(p.flowerPolicy);
+                    out.writeInt(PATCH_DECOR_MAGIC);
+                    out.writeLong(p.decorEpoch);
+                    out.writeInt(p.decorPolicy);
+                    out.writeInt(p.decorations.size());
+                    for (GroundDecoration r : p.decorations) {
+                        out.writeInt(r.position);
+                        out.writeUTF(r.type.name());
+                        out.writeInt(r.group);
+                        out.writeByte(r.state);
+                    }
                 }
                 chunk.getPersistentDataContainer()
                         .set(dataKey, PersistentDataType.BYTE_ARRAY, bytes.toByteArray());
@@ -3152,6 +3730,27 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
                 } catch (java.io.EOFException oldJournal) {
                     p.grassPolicy = 0;
                     p.flowerPolicy = 0;
+                }
+                int firstDecor = in.read();
+                if (firstDecor >= 0) {
+                    int marker =
+                            (firstDecor << 24)
+                                    | (in.readUnsignedByte() << 16)
+                                    | (in.readUnsignedByte() << 8)
+                                    | in.readUnsignedByte();
+                    if (marker != PATCH_DECOR_MAGIC)
+                        throw new IOException("Unknown fall decorations");
+                    p.decorEpoch = in.readLong();
+                    p.decorPolicy = in.readInt();
+                    n = count(in);
+                    for (int i = 0; i < n; i++) {
+                        int position = in.readInt();
+                        Material type = Material.valueOf(in.readUTF());
+                        int group = in.readInt(), state = in.readUnsignedByte();
+                        if (position < 256 || group < 256 || state > 2 || !decorationType(type))
+                            throw new IOException("Invalid fall decoration");
+                        p.decorations.add(new GroundDecoration(position, type, group, state));
+                    }
                 }
                 return p;
             }
@@ -3218,6 +3817,8 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
             for (GroundGrass r : p.grass) if (grassStep(chunk, p, r, true)) lastRestoredGrass++;
             for (GroundFlower r : p.flowers)
                 if (flowerStep(chunk, p, r, true)) lastRemovedFlowers++;
+            for (GroundDecoration r : p.decorations)
+                if (decorationStep(chunk, p, r, true)) lastRemovedDecorations++;
             if (p.dirty) flush(chunk, p);
         }
 
@@ -3225,6 +3826,7 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
             resetScans();
             lastRestoredGrass = 0;
             lastRemovedFlowers = 0;
+            lastRemovedDecorations = 0;
             lastUnavailable = 0;
             Set<Key> targets = new LinkedHashSet<>(index);
             targets.addAll(patches.keySet());
@@ -3265,6 +3867,11 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
                 }
             for (GroundFlower r : p.flowers)
                 if (r.position == pos && r.state != 2 && !isSnowOverlay(block.getType())) {
+                    r.state = 2;
+                    p.dirty = true;
+                }
+            for (GroundDecoration r : p.decorations)
+                if (r.position == pos && r.state != 2) {
                     r.state = 2;
                     p.dirty = true;
                 }
@@ -3312,6 +3919,22 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
                                     .map(m -> m.name().toLowerCase(java.util.Locale.ROOT))
                                     .collect(java.util.stream.Collectors.joining(", "))
                             + ".");
+            long bushes = 0, fungi = 0, pumpkins = 0;
+            for (GroundPatch p : patches.values())
+                for (GroundDecoration r : p.decorations) {
+                    if (r.state != 1) continue;
+                    if (r.type == Material.DEAD_BUSH) bushes++;
+                    else if (r.type == Material.CRIMSON_FUNGUS) fungi++;
+                    else pumpkins++;
+                }
+            sender.sendMessage(
+                    "§eFall plants (cached): §f"
+                            + bushes
+                            + " dead bushes, "
+                            + fungi
+                            + " crimson fungi, "
+                            + pumpkins
+                            + " pumpkins/lanterns.");
             sender.sendMessage(
                     "§eGround saved chunks: §f"
                             + index.size()
@@ -3323,11 +3946,13 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
 
     private static final class GroundPatch {
         final int minY;
-        long grassEpoch, flowerEpoch;
-        int eligibleGrass, cursor, grassPolicy, flowerPolicy;
+        long grassEpoch, flowerEpoch, decorEpoch;
+        int eligibleGrass, cursor, grassPolicy, flowerPolicy, decorPolicy;
         boolean dirty;
         final List<GroundGrass> grass = new ArrayList<>();
         final List<GroundFlower> flowers = new ArrayList<>();
+        final List<GroundDecoration> decorations = new ArrayList<>();
+        final List<Integer> autumnSites = new ArrayList<>(); // Scan-only; not serialized.
 
         GroundPatch(int minY) {
             this.minY = minY;
@@ -3354,6 +3979,19 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
         GroundFlower(int position, Material type, int state) {
             this.position = position;
             this.type = type;
+            this.state = state;
+        }
+    }
+
+    private static final class GroundDecoration {
+        final int position, group;
+        final Material type;
+        int state; // 0 planned, 1 placed, 2 released; explicit edits are never regenerated.
+
+        GroundDecoration(int position, Material type, int group, int state) {
+            this.position = position;
+            this.type = type;
+            this.group = group;
             this.state = state;
         }
     }
@@ -3444,7 +4082,7 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
                 || world == null
                 || world.getEnvironment() != World.Environment.NORMAL) return false;
         Key key = new Key(world.getUID(), location.getBlockX() >> 4, location.getBlockZ() >> 4);
-        return location.getY() >= seasons.snow.minimumSnowY(key);
+        return location.getY() >= seasons.snow.minimumSnowY(key, location.getBlock().getBiome());
     }
 
     private boolean coldHalf() {
@@ -3505,12 +4143,15 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onSeasonalFade(BlockFadeEvent event) {
         Material material = event.getBlock().getType();
+        if (material == Material.SNOW && snow.protectedSnow(event.getBlock())) {
+            event.setCancelled(true);
+            return;
+        }
         if (enabled
                 && event.getBlock().getWorld().getEnvironment() == World.Environment.NORMAL
                 && (material == Material.SNOW || material == Material.SNOW_BLOCK)) {
             // Cold: never melt. Warm: layers use the indexed, elevation-aware thaw rate.
-            if (snow.snowy(event.getBlock().getBiome())
-                    || (!snow.thawing && (coldHalf() || material == Material.SNOW)))
+            if (!snow.thawing && (coldHalf() || material == Material.SNOW))
                 event.setCancelled(true);
         }
     }
@@ -3561,6 +4202,88 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
         private final Set<Key> ownedChunks = new LinkedHashSet<>();
         private final Map<Key, Set<Long>> ownedCache = new HashMap<>();
         private NamespacedKey ownedSnowKey;
+        private NamespacedKey legacyInitialSnowKey;
+        // Keep first-load baselines through chunk unloads, only for this plugin session.
+        private final Map<Key, Set<Long>> initialSnow = new HashMap<>();
+        private final Map<Key, InitialSnowScan> initialScans = new HashMap<>();
+
+        private void captureInitialSnow(Chunk chunk) {
+            if (chunk.getWorld().getEnvironment() != World.Environment.NORMAL) return;
+            Key key = key(chunk);
+            if (initialSnow.containsKey(key) || initialScans.containsKey(key)) return;
+            // Older versions saved baselines on disk. Never reuse those on a new session.
+            chunk.getPersistentDataContainer().remove(legacyInitialSnowKey);
+            World world = chunk.getWorld();
+            InitialSnowScan scan =
+                    new InitialSnowScan(
+                            chunk.getChunkSnapshot(false, false, false),
+                            world.getMinHeight(),
+                            world.getMaxHeight());
+            initialScans.put(key, scan);
+            preloadWorker.execute(
+                    () -> {
+                        List<Long> found = scan.find();
+                        onMain(
+                                () -> {
+                                    if (initialScans.get(key) != scan) return;
+                                    World loadedWorld = Bukkit.getWorld(key.world);
+                                    if (loadedWorld == null
+                                            || !loadedWorld.isChunkLoaded(key.x, key.z)) return;
+                                    finishInitialScan(
+                                            loadedWorld.getChunkAt(key.x, key.z), scan, found);
+                                });
+                    });
+        }
+
+        private void finishInitialScan(Chunk chunk) {
+            InitialSnowScan scan = initialScans.get(key(chunk));
+            if (scan != null) finishInitialScan(chunk, scan, scan.find());
+        }
+
+        private void finishInitialScan(Chunk chunk, InitialSnowScan scan, List<Long> found) {
+            Key key = key(chunk);
+            if (initialScans.get(key) != scan) return;
+            Set<Long> positions = new HashSet<>();
+            for (long position : found)
+                if (!scan.edited.contains(position)
+                        && chunk.getWorld()
+                                        .getBlockAt(x(position), y(position), z(position))
+                                        .getType()
+                                == Material.SNOW) positions.add(position);
+            initialSnow.put(key, positions);
+            initialScans.remove(key);
+        }
+
+        private void finishInitialScans() {
+            for (Key key : new ArrayList<>(initialScans.keySet())) {
+                World world = Bukkit.getWorld(key.world);
+                if (world != null && world.isChunkLoaded(key.x, key.z))
+                    finishInitialScan(world.getChunkAt(key.x, key.z));
+            }
+        }
+
+        private static final class InitialSnowScan {
+            final ChunkSnapshot snapshot;
+            final int minHeight, maxHeight;
+            final Set<Long> edited = new HashSet<>();
+
+            InitialSnowScan(ChunkSnapshot snapshot, int minHeight, int maxHeight) {
+                this.snapshot = snapshot;
+                this.minHeight = minHeight;
+                this.maxHeight = maxHeight;
+            }
+
+            List<Long> find() {
+                return snapshotSnow(
+                        snapshot, minHeight, maxHeight, 0, 15, minHeight, maxHeight - 1, 0, 15);
+            }
+
+            boolean contains(Block block, long position) {
+                return !edited.contains(position)
+                        && snapshot.getBlockType(block.getX() & 15, block.getY(), block.getZ() & 15)
+                                == Material.SNOW;
+            }
+        }
 
         private Set<Long> owned(Chunk chunk) {
             Key key = key(chunk);
@@ -3615,11 +4338,17 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
                     }
                     try {
                         Chunk chunk = world.getChunkAt(key.x, key.z);
+                        captureInitialSnow(chunk);
+                        finishInitialScan(chunk);
                         if (plugin.isEnabled() && chunk.addPluginChunkTicket(plugin))
                             tickets.add(key);
                         Set<Long> positions = owned(chunk);
                         for (long position : new ArrayList<>(positions)) {
                             Block block = world.getBlockAt(x(position), y(position), z(position));
+                            if (protectedSnow(block) || pendingProtection(block)) {
+                                retained++;
+                                continue;
+                            }
                             // A layer changed by a player or another plugin is no longer ours.
                             if (block.getBlockData() instanceof Snow layer
                                     && layer.getLayers() == 1) {
@@ -3663,13 +4392,373 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
             return new int[] {removed, unavailable, retained};
         }
 
+        private boolean protectedSnow(Block block) {
+            Chunk chunk = block.getChunk();
+            Key key = key(chunk);
+            long position = pack(block.getX(), block.getY(), block.getZ());
+            Set<Long> positions = protectedLayers.get(key);
+            if (positions != null && positions.contains(position)) return true;
+            captureInitialSnow(chunk);
+            positions = initialSnow.get(key);
+            if (positions != null) return positions.contains(position);
+            InitialSnowScan scan = initialScans.get(key);
+            return scan != null && scan.contains(block, position);
+        }
+
+        private void unprotect(Block block) {
+            Key key = key(block.getChunk());
+            Set<Long> positions = protectedLayers.get(key);
+            if (positions != null
+                    && positions.remove(pack(block.getX(), block.getY(), block.getZ()))) {
+                if (positions.isEmpty()) protectedLayers.remove(key);
+                protectionDirty = true;
+            }
+            long position = pack(block.getX(), block.getY(), block.getZ());
+            InitialSnowScan scan = initialScans.get(key);
+            if (scan != null) scan.edited.add(position);
+            positions = initialSnow.get(key);
+            if (positions != null) positions.remove(position);
+        }
+
+        private boolean summerClearWindow() {
+            long part = elapsed % (4 * SEASON_TICKS);
+            return enabled && part >= SEASON_TICKS / 2 && part < SEASON_TICKS + SEASON_TICKS / 2;
+        }
+
+        private boolean pendingProtection(Block block) {
+            SnowSelection job = protectionSelection;
+            return job != null
+                    && job.world.equals(block.getWorld().getUID())
+                    && block.getX() >= job.minX
+                    && block.getX() <= job.maxX
+                    && block.getY() >= job.minY
+                    && block.getY() <= job.maxY
+                    && block.getZ() >= job.minZ
+                    && block.getZ() <= job.maxZ;
+        }
+
+        private boolean selectingChunk(Key key) {
+            SnowSelection job = protectionSelection;
+            return job != null
+                    && job.world.equals(key.world)
+                    && key.x >= (job.minX >> 4)
+                    && key.x <= (job.maxX >> 4)
+                    && key.z >= (job.minZ >> 4)
+                    && key.z <= (job.maxZ >> 4);
+        }
+
+        private void clearSummerChunk(Chunk chunk) {
+            clearSummerChunk(chunk, false);
+        }
+
+        private void clearSummerChunk(Chunk chunk, boolean selectionFinished) {
+            if (!summerClearWindow() || (!selectionFinished && selectingChunk(key(chunk)))) return;
+            World world = chunk.getWorld();
+            if (world.getEnvironment() != World.Environment.NORMAL) return;
+            ChunkSnapshot snapshot = chunk.getChunkSnapshot(false, false, false);
+            for (long pos :
+                    snapshotSnow(
+                            snapshot,
+                            world.getMinHeight(),
+                            world.getMaxHeight(),
+                            0,
+                            15,
+                            world.getMinHeight(),
+                            world.getMaxHeight() - 1,
+                            0,
+                            15)) {
+                Block block = world.getBlockAt(x(pos), y(pos), z(pos));
+                if (block.getType() == Material.SNOW
+                        && !snowy(block.getBiome())
+                        && !protectedSnow(block)) clearSnowForPreload(block);
+            }
+        }
+
+        private static List<Long> snapshotSnow(
+                ChunkSnapshot snapshot,
+                int minHeight,
+                int maxHeight,
+                int x1,
+                int x2,
+                int y1,
+                int y2,
+                int z1,
+                int z2) {
+            List<Long> positions = new ArrayList<>();
+            int low = Math.max(minHeight, y1), high = Math.min(maxHeight - 1, y2);
+            if (low > high) return positions;
+            for (int sy = (low - minHeight) >> 4; sy <= (high - minHeight) >> 4; sy++) {
+                if (snapshot.isSectionEmpty(sy)) continue;
+                int start = Math.max(low, minHeight + sy * 16);
+                int end = Math.min(high, minHeight + sy * 16 + 15);
+                for (int yy = start; yy <= end; yy++)
+                    for (int xx = x1; xx <= x2; xx++)
+                        for (int zz = z1; zz <= z2; zz++)
+                            if (snapshot.getBlockType(xx, yy, zz) == Material.SNOW)
+                                positions.add(
+                                        pack(
+                                                (snapshot.getX() << 4) + xx,
+                                                yy,
+                                                (snapshot.getZ() << 4) + zz));
+            }
+            return positions;
+        }
+
+        private boolean protectCommand(CommandSender sender, String[] args) {
+            if (!sender.hasPermission("firstplugin.snowzone")) {
+                sender.sendMessage("§cYou do not have permission to protect snow.");
+                return true;
+            }
+            if (!(sender instanceof Player player)) {
+                sender.sendMessage("§cRun /snowzone as a player in the selection's world.");
+                return true;
+            }
+            if (args.length != 6) {
+                sender.sendMessage("§eUsage: /snowzone <x1> <y1> <z1> <x2> <y2> <z2>");
+                return true;
+            }
+            if (protectionSelection != null) {
+                sender.sendMessage("§eA snowzone selection is already being scanned.");
+                return true;
+            }
+            int[] c = new int[6];
+            try {
+                for (int i = 0; i < 6; i++) c[i] = Integer.parseInt(args[i]);
+            } catch (NumberFormatException ex) {
+                sender.sendMessage("§cCoordinates must be whole numbers.");
+                return true;
+            }
+            for (int i : new int[] {0, 2, 3, 5})
+                if (c[i] < -30_000_000 || c[i] > 30_000_000) {
+                    sender.sendMessage("§cSelection is outside the world coordinate bounds.");
+                    return true;
+                }
+            World world = player.getWorld();
+            SnowSelection job =
+                    new SnowSelection(
+                            sender,
+                            world.getUID(),
+                            Math.min(c[0], c[3]),
+                            Math.max(c[0], c[3]),
+                            Math.max(world.getMinHeight(), Math.min(c[1], c[4])),
+                            Math.min(world.getMaxHeight() - 1, Math.max(c[1], c[4])),
+                            Math.min(c[2], c[5]),
+                            Math.max(c[2], c[5]));
+            if (job.minY > job.maxY) {
+                sender.sendMessage("§eThe selection does not intersect this world's height range.");
+                return true;
+            }
+            if (job.total > MAX_SNOWZONE_CHUNKS) {
+                sender.sendMessage("§cSelect at most " + MAX_SNOWZONE_CHUNKS + " chunks at once.");
+                return true;
+            }
+            protectionSelection = job;
+            sender.sendMessage("§eScanning existing snow layers in " + job.total + " chunk(s)...");
+            return true;
+        }
+
+        private void advanceProtectionSelection() {
+            SnowSelection job = protectionSelection;
+            if (job == null || job.busy) return;
+            World world = Bukkit.getWorld(job.world);
+            if (world == null) {
+                job.sender.sendMessage("§cSnowzone scan stopped because its world is unavailable.");
+                cancelProtectionSelection();
+                return;
+            }
+            job.busy = true;
+            int cx = job.nextX, cz = job.nextZ;
+            world.getChunkAtAsync(cx, cz, false)
+                    .whenComplete(
+                            (chunk, error) ->
+                                    onMain(
+                                            () -> {
+                                                if (protectionSelection != job) return;
+                                                if (error != null || chunk == null) {
+                                                    if (error != null) job.failed++;
+                                                    finishProtectionChunk(job, null);
+                                                    return;
+                                                }
+                                                job.held = chunk;
+                                                job.ticket = chunk.addPluginChunkTicket(plugin);
+                                                ChunkSnapshot snapshot =
+                                                        chunk.getChunkSnapshot(false, false, false);
+                                                int minHeight = world.getMinHeight(),
+                                                        maxHeight = world.getMaxHeight();
+                                                preloadWorker.execute(
+                                                        () -> {
+                                                            try {
+                                                                List<Long> found =
+                                                                        snapshotSnow(
+                                                                                snapshot,
+                                                                                minHeight,
+                                                                                maxHeight,
+                                                                                Math.max(
+                                                                                        0,
+                                                                                        job.minX
+                                                                                                - (cx
+                                                                                                        << 4)),
+                                                                                Math.min(
+                                                                                        15,
+                                                                                        job.maxX
+                                                                                                - (cx
+                                                                                                        << 4)),
+                                                                                job.minY,
+                                                                                job.maxY,
+                                                                                Math.max(
+                                                                                        0,
+                                                                                        job.minZ
+                                                                                                - (cz
+                                                                                                        << 4)),
+                                                                                Math.min(
+                                                                                        15,
+                                                                                        job.maxZ
+                                                                                                - (cz
+                                                                                                        << 4)));
+                                                                onMain(
+                                                                        () -> {
+                                                                            if (protectionSelection
+                                                                                    != job) return;
+                                                                            Key key = key(chunk);
+                                                                            for (long pos : found) {
+                                                                                Block block =
+                                                                                        world
+                                                                                                .getBlockAt(
+                                                                                                        x(
+                                                                                                                pos),
+                                                                                                        y(
+                                                                                                                pos),
+                                                                                                        z(
+                                                                                                                pos));
+                                                                                if (block.getType()
+                                                                                        != Material
+                                                                                                .SNOW)
+                                                                                    continue;
+                                                                                if (protectedLayers
+                                                                                        .computeIfAbsent(
+                                                                                                key,
+                                                                                                k ->
+                                                                                                        new HashSet<>())
+                                                                                        .add(pos))
+                                                                                    job.added++;
+                                                                                SnowChunk state =
+                                                                                        active.get(
+                                                                                                key);
+                                                                                if (state != null)
+                                                                                    removeMeltable(
+                                                                                            state,
+                                                                                            pos);
+                                                                            }
+                                                                            saveAsync(null);
+                                                                            finishProtectionChunk(
+                                                                                    job, chunk);
+                                                                        });
+                                                            } catch (RuntimeException ex) {
+                                                                plugin.getLogger()
+                                                                        .log(
+                                                                                Level.WARNING,
+                                                                                "Could not scan"
+                                                                                    + " protected"
+                                                                                    + " snow",
+                                                                                ex);
+                                                                onMain(
+                                                                        () -> {
+                                                                            if (protectionSelection
+                                                                                    == job)
+                                                                                finishProtectionChunk(
+                                                                                        job, chunk);
+                                                                        });
+                                                            }
+                                                        });
+                                            }));
+        }
+
+        private void finishProtectionChunk(SnowSelection job, Chunk chunk) {
+            if (job.ticket && job.held != null) job.held.removePluginChunkTicket(plugin);
+            job.held = null;
+            job.ticket = false;
+            job.busy = false;
+            job.done++;
+            if (job.nextX == (job.maxX >> 4)) {
+                job.nextX = job.minX >> 4;
+                job.nextZ++;
+            } else job.nextX++;
+            if (job.done == job.total) {
+                protectionSelection = null;
+                saveBlocking();
+                job.sender.sendMessage("§aProtected " + job.added + " additional snow layers.");
+                if (job.failed != 0)
+                    job.sender.sendMessage("§eCould not scan " + job.failed + " chunk(s).");
+            }
+            // Apply an overdue summer clear after the selection's layers are protected.
+            if (chunk != null && summerClearWindow()) clearSummerChunk(chunk, true);
+        }
+
+        private void cancelProtectionSelection() {
+            SnowSelection job = protectionSelection;
+            protectionSelection = null;
+            if (job != null && job.ticket && job.held != null)
+                job.held.removePluginChunkTicket(plugin);
+        }
+
+        private static final class SnowSelection {
+            final CommandSender sender;
+            final UUID world;
+            final int minX, maxX, minY, maxY, minZ, maxZ;
+            final long total;
+            int nextX, nextZ;
+            long done, added, failed;
+            boolean busy, ticket;
+            Chunk held;
+
+            SnowSelection(
+                    CommandSender sender,
+                    UUID world,
+                    int minX,
+                    int maxX,
+                    int minY,
+                    int maxY,
+                    int minZ,
+                    int maxZ) {
+                this.sender = sender;
+                this.world = world;
+                this.minX = minX;
+                this.maxX = maxX;
+                this.minY = minY;
+                this.maxY = maxY;
+                this.minZ = minZ;
+                this.maxZ = maxZ;
+                nextX = minX >> 4;
+                nextZ = minZ >> 4;
+                total = (long) ((maxX >> 4) - (minX >> 4) + 1) * ((maxZ >> 4) - (minZ >> 4) + 1);
+            }
+        }
+
         private static final int MELT_LOW_Y = 90, SNOW_HIGH_Y = 130, WARM_SNOW_MIN_Y = 126;
         private static final int SNOW_LINE_MAX_Y = 95;
+        private static final int HOT_SNOW_LINE_MIN_Y = 90, HOT_SNOW_LINE_MAX_Y = 100;
+        private static final Set<String> HOT_BIOME_KEYS =
+                Set.of(
+                        "minecraft:desert",
+                        "minecraft:badlands",
+                        "minecraft:wooded_badlands",
+                        "minecraft:eroded_badlands",
+                        "minecraft:savanna",
+                        "minecraft:savanna_plateau",
+                        "minecraft:windswept_savanna",
+                        "minecraft:jungle",
+                        "minecraft:sparse_jungle",
+                        "minecraft:bamboo_jungle");
         private static final double COVERAGE_REFERENCE = 0.75;
         private static final double MELT_FRACTION_PER_SECOND = 0.05;
         private static final double MELT_MAX_LAYERS_PER_SECOND = 400.0;
         private static final int MELT_MAX_CHANGES_PER_TICK = 20;
         private static final int SNOW_PROFILE_MAGIC = 0x53535031;
+        private static final int SNOW_PROTECTION_MAGIC = 0x53535032;
+        private static final long MAX_SNOWZONE_CHUNKS = 4096;
+        private final Map<Key, Set<Long>> protectedLayers = new HashMap<>();
+        private boolean protectionDirty, wasSummerClearWindow;
+        private SnowSelection protectionSelection;
         private volatile SnowProfile snowProfile;
         private final Map<UUID, Integer> seaLevels = new ConcurrentHashMap<>();
 
@@ -3682,10 +4771,9 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
             if (snowProfile != null && snowProfile.winter == winter) return;
             SplittableRandom random = new SplittableRandom(mix(winter ^ 0x536e6f7750726f66L));
             // About 70-80% high-altitude coverage after the initial 150-second storm.
-            // Four falls in five have minimal coverage at the snow line; one in five is snowier.
-            double maximum = random.nextDouble(0.33, 0.38);
-            double ratio =
-                    random.nextDouble(0.08, 0.2);
+            // Snow-line elevation is drawn independently from these intensity parameters.
+            double maximum = random.nextDouble(0.36, 0.4);
+            double ratio = random.nextDouble(0.13, 0.25);
             snowProfile =
                     new SnowProfile(
                             winter, maximum * ratio, maximum, random.nextDouble(0.95, 1.05));
@@ -3696,15 +4784,39 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
         }
 
         private int coldSnowLine(Key key) {
+            return coldSnowLine(key, false);
+        }
+
+        private int coldSnowLine(Key key, boolean hot) {
             SnowProfile profile = snowProfile;
-            return snowLine(profile == null ? winterId() : profile.winter, seaLevel(key));
+            long winter = profile == null ? winterId() : profile.winter;
+            return hot ? hotSnowLine(winter) : snowLine(winter, seaLevel(key));
+        }
+
+        private static boolean hotBiome(Biome biome) {
+            return HOT_BIOME_KEYS.contains(biome.getKey().toString());
+        }
+
+        private static int hotSnowLine(long winter) {
+            // Independent yearly draw; the persisted winter id makes both snow lines stable.
+            double draw = (mix(winter ^ 0x486f74536e6f774cL) >>> 11) * 0x1.0p-53;
+            return HOT_SNOW_LINE_MIN_Y
+                    + (int) (draw * (HOT_SNOW_LINE_MAX_Y - HOT_SNOW_LINE_MIN_Y + 1));
+        }
+
+        private static double lowSnowLineMultiplier(int sea, int line) {
+            double midpoint = (sea + Math.max(sea, SNOW_LINE_MAX_Y)) / 2.0;
+            if (midpoint <= sea) return 1.0;
+            return 1.0 + Math.max(0.0, Math.min(1.0, (midpoint - line) / (midpoint - sea)));
         }
 
         private static int snowLine(long winter, int sea) {
             // A separate random draw keeps the snow line independent of snowfall intensity.
             // The persisted winter id also makes the line stable across unloads and restarts.
             double draw = (mix(winter ^ 0x536e6f774c696e65L) >>> 11) * 0x1.0p-53;
-            return sea + (int) (draw * (Math.max(sea - 20, SNOW_LINE_MAX_Y) - sea + 1));
+            int lower = sea - 20;
+            int selected = lower + (int) (draw * (Math.max(lower, SNOW_LINE_MAX_Y) - lower + 1));
+            return Math.max(sea, selected);
         }
 
         private static double coverageProbability(
@@ -3735,7 +4847,7 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
         private static final long SNOW_ACCUMULATION_MILLIS = 150_000L; // 2 minutes 30 seconds.
         private static final long DEPOSITION_INTERVAL_NANOS = 1_000_000_000L;
         private static final long SAMPLE_BUDGET_NANOS = 1_500_000L;
-        // Quantiles of four-block smooth noise, calibrated once offline. They convert desired
+        // Quantiles of two-block smooth noise, calibrated once offline. They convert desired
         // coverage into a threshold without repeating a calibration or simulation per chunk.
         private static final double[] PRELOAD_COVERAGE_LEVELS = {
             0, 0.01, 0.02, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.35, 0.4, 0.45, 0.5, 0.55, 0.6, 0.65,
@@ -3743,29 +4855,29 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
         };
         private static final double[] PRELOAD_NOISE_QUANTILES = {
             0.0,
-            0.0654427,
-            0.09624959,
-            0.15022501,
-            0.20833969,
-            0.25568655,
-            0.29807239,
-            0.33692625,
-            0.37325847,
-            0.40729021,
-            0.43948244,
-            0.4703065,
-            0.5003083,
-            0.53022531,
-            0.56116724,
-            0.59355235,
-            0.62755501,
-            0.66369187,
-            0.70251048,
-            0.74451192,
-            0.7919221,
-            0.84956197,
-            0.90338952,
-            0.9340577,
+            0.035303545818902535,
+            0.06382078879698745,
+            0.12985579405213407,
+            0.207722971659642,
+            0.26571760815825535,
+            0.31194514221800007,
+            0.351220201255868,
+            0.3857512103316834,
+            0.4172317967699734,
+            0.4464852329907076,
+            0.4740813183199558,
+            0.5005859028273212,
+            0.5270414275052528,
+            0.5547128063448185,
+            0.5838101696625605,
+            0.6153432609759947,
+            0.6498458903722375,
+            0.6889186984279089,
+            0.7352326071735698,
+            0.7928961920275462,
+            0.8707683844218085,
+            0.9362713199246102,
+            0.9648041861196868,
             1.0
         };
 
@@ -3788,6 +4900,9 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
         private final Map<Key, SnowChunk> active = new HashMap<>();
         private final Set<Key> pendingPreloads = ConcurrentHashMap.newKeySet();
         private final ArrayDeque<SnowCapture> captures = new ArrayDeque<>();
+        // Number of real storm attempts recorded for fully covered chunks this winter.
+        private final Map<Key, Integer> stormAttemptSamples = new HashMap<>();
+        private long stormSampleWinter = Long.MIN_VALUE;
         private long preloadSerial;
         private final ArrayDeque<Key> preloadQueue = new ArrayDeque<>();
         private final ArrayDeque<SnowPreload> readyPreloads = new ArrayDeque<>();
@@ -3817,6 +4932,7 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
                                 + " plugin.yml.");
             coverageKey = new NamespacedKey(plugin, "season_snow_coverage_v1");
             ownedSnowKey = new NamespacedKey(plugin, "season_owned_snow_v1");
+            legacyInitialSnowKey = new NamespacedKey(plugin, "season_initial_snow_v1");
             preloadWorker =
                     Executors.newSingleThreadExecutor(
                             r -> {
@@ -3905,6 +5021,9 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
                 nextId = Math.max(nextId, entry.getInteger("id") + 1);
             }
             int[] snowIds = new int[nextId], rainIds = new int[nextId];
+            boolean[] hotIds = new boolean[nextId];
+            for (NbtCompound entry : original)
+                hotIds[entry.getInteger("id")] = HOT_BIOME_KEYS.contains(entry.getString("name"));
             for (int i = 0; i < nextId; i++) snowIds[i] = i;
             for (NbtCompound entry : original) {
                 NbtCompound climate = entry.getCompound("element");
@@ -3966,7 +5085,7 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
             event.setPacket(packet);
             sessions.put(
                     event.getPlayer().getUniqueId(),
-                    new BiomeSession(snowIds, rainIds, Math.max(4, bitsFor(nextId))));
+                    new BiomeSession(snowIds, rainIds, hotIds, Math.max(4, bitsFor(nextId))));
         }
 
         private void rewriteChunk(PacketEvent event) throws IOException {
@@ -3977,12 +5096,12 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
             PacketContainer original = event.getPacket();
             int cx = original.getIntegers().read(0), cz = original.getIntegers().read(1);
             Key key = new Key(world.getUID(), cx, cz);
-            int minimumY =
+            boolean seasonal =
                     enabled
-                                    && world.getEnvironment() == World.Environment.NORMAL
-                                    && allowed.contains(key)
-                            ? minimumSnowY(key)
-                            : Integer.MAX_VALUE;
+                            && world.getEnvironment() == World.Environment.NORMAL
+                            && allowed.contains(key);
+            int minimumY = seasonal ? minimumSnowY(key) : Integer.MAX_VALUE;
+            int hotMinimumY = seasonal ? minimumSnowY(key, true) : Integer.MAX_VALUE;
             WrappedLevelChunkData.ChunkData data = original.getLevelChunkData().read(0);
             byte[] rewritten =
                     rewriteBiomes(
@@ -3991,6 +5110,7 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
                             (world.getMaxHeight() - world.getMinHeight()) / 16,
                             session,
                             minimumY,
+                            hotMinimumY,
                             tridentRainApplies(world));
             if (rewritten == null) return;
             // Chunk packets may be shared by players; isolate the mutable data wrapper as well.
@@ -4022,10 +5142,19 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
                             .getPersistentDataContainer()
                             .get(coverageKey, PersistentDataType.LONG_ARRAY);
             state.coverageWinter = winter;
+            if (stormSampleWinter != winter) {
+                stormAttemptSamples.clear();
+                stormSampleWinter = winter;
+            }
             state.coverageFlags =
-                    record != null && record.length == 2 && record[0] == winter
+                    record != null && record.length >= 2 && record[0] == winter
                             ? (int) record[1] & (FULL_STORM | PARTIAL_STORM | PRELOADED)
                             : 0;
+            if (record != null && record.length >= 3 && record[0] == winter
+                    && (state.coverageFlags & FULL_STORM) != 0 && record[2] >= 0) {
+                state.stormAttempts = (int) Math.min(Integer.MAX_VALUE, record[2]);
+                stormAttemptSamples.put(state.key, state.stormAttempts);
+            }
         }
 
         private void writeCoverage(SnowChunk state) {
@@ -4036,7 +5165,8 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
                         .set(
                                 coverageKey,
                                 PersistentDataType.LONG_ARRAY,
-                                new long[] {state.coverageWinter, state.coverageFlags});
+                                new long[] {state.coverageWinter, state.coverageFlags,
+                                    (state.coverageFlags & FULL_STORM) != 0 ? state.stormAttempts : -1});
         }
 
         private boolean initialStormActive() {
@@ -4048,6 +5178,8 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
             if (!initialStormActive() || state.stormEnd == lateFallUntilMillis) return;
             readCoverage(state);
             state.stormEnd = lateFallUntilMillis;
+            state.stormAttempts = 0;
+            stormAttemptSamples.remove(state.key);
             state.fullStormCandidate =
                     atStart
                             && state.admitted
@@ -4063,6 +5195,7 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
             if (state.stormEnd != ended || state.coverageWinter != winterId()) return;
             if (state.fullStormCandidate) {
                 state.coverageFlags = (state.coverageFlags & ~PARTIAL_STORM) | FULL_STORM;
+                stormAttemptSamples.put(state.key, state.stormAttempts);
                 writeCoverage(state);
             }
             state.fullStormCandidate = false;
@@ -4160,23 +5293,44 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
         }
 
         private int minimumSnowY(Key key) {
-            return coldFor(key) ? coldSnowLine(key) : WARM_SNOW_MIN_Y;
+            return minimumSnowY(key, false);
+        }
+
+        private int minimumSnowY(Key key, Biome biome) {
+            return minimumSnowY(key, hotBiome(biome));
+        }
+
+        private int minimumSnowY(Key key, boolean hot) {
+            return coldFor(key) ? coldSnowLine(key, hot) : WARM_SNOW_MIN_Y;
         }
 
         private double accumulationChance(Key key, int y) {
-            if (y < minimumSnowY(key)) return 0.0;
-            return coldAccumulationChance(key, y)
+            return accumulationChance(key, y, Biome.PLAINS);
+        }
+
+        private double accumulationChance(Key key, int y, Biome biome) {
+            boolean hot = hotBiome(biome);
+            if (y < minimumSnowY(key, hot)) return 0.0;
+            return coldAccumulationChance(key, y, hot)
                     * (coldFor(key) ? 1.0 : WARM_ACCUMULATION_MULTIPLIER);
         }
 
         private double coldAccumulationChance(Key key, int y) {
+            return coldAccumulationChance(key, y, false);
+        }
+
+        private double coldAccumulationChance(Key key, int y, boolean hot) {
             SnowProfile profile = snowProfile;
+            int floor = coldSnowLine(key, hot);
+            double lineMultiplier = hot ? 1.0 : lowSnowLineMultiplier(seaLevel(key), floor);
             return profile == null
-                    ? coverageProbability(y, coldSnowLine(key), 0.004, 0.335, 1.0)
+                    ? coverageProbability(y, floor, 0.004 * lineMultiplier, 0.335, 1.0)
                     : coverageProbability(
                             y,
-                            coldSnowLine(key),
-                            profile.minProbability,
+                            floor,
+                            Math.min(
+                                    profile.maxProbability,
+                                    profile.minProbability * lineMultiplier),
                             profile.maxProbability,
                             profile.rateScale);
         }
@@ -4195,6 +5349,8 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
 
             lateFallUntilMillis = 0;
             lastAccumulationYear = -1;
+            stormAttemptSamples.clear();
+            stormSampleWinter = Long.MIN_VALUE;
             surveySerial++;
             installingSurvey = null;
             pendingMelt = null;
@@ -4301,16 +5457,21 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
                                     HeightMap.WORLD_SURFACE);
                     // Calculate against the post-clear surface without changing the world.
                     // The old snow remains visible until the complete replacement is ready.
-                    boolean replacing = top.getType() == Material.SNOW && !snowy(top.getBiome());
+                    if (top.getType() == Material.SNOW && protectedSnow(top)) continue;
+                    boolean replacing =
+                            top.getType() == Material.SNOW
+                                    && !snowy(top.getBiome())
+                                    && !protectedSnow(top);
                     if (top.getY() + (replacing ? 0 : 1) >= world.getMaxHeight()) continue;
                     Block place = replacing ? top : top.getRelative(0, 1, 0);
                     if (replacing)
                         capture.surface.clear.add(pack(top.getX(), top.getY(), top.getZ()));
                     capture.surface.y[i] = place.getY();
-                    capture.surface.threshold[i] = preloadThreshold(state.key, place.getY());
+                    Biome biome = place.getBiome();
+                    capture.surface.probability[i] = coldAccumulationChance(state.key, place.getY(), hotBiome(biome));
                     capture.surface.eligible[i] =
-                            place.getY() >= coldSnowLine(state.key)
-                                    && !snowy(place.getBiome())
+                            place.getY() >= coldSnowLine(state.key, hotBiome(biome))
+                                    && !snowy(biome)
                                     && (place.getType().isAir() || replacing)
                                     && place.getLightFromBlocks() < 10
                                     && place.canPlace(data);
@@ -4318,6 +5479,27 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
                 if (capture.cursor < 256) {
                     captures.addLast(capture);
                     continue;
+                }
+                double attempts = observedStormAttempts(state.key.world);
+                for (int i = 0; i < 256; i++) {
+                    if (!capture.surface.eligible[i]) continue;
+                    int eligible = 0, total = 0;
+                    int cx = i & 15, cz = i >> 4;
+                    for (int dz = -2; dz <= 2; dz++)
+                        for (int dx = -2; dx <= 2; dx++) {
+                            int x = cx + dx, z = cz + dz;
+                            if (x < 0 || x >= 16 || z < 0 || z >= 16) continue;
+                            total++;
+                            if (capture.surface.eligible[(z << 4) | x]) eligible++;
+                        }
+                    double fraction = (double) eligible / total;
+                    double probability = capture.surface.probability[i];
+                    double connectivity = Math.min(1.0, 0.15 + 1.3 * fraction);
+                    // Fragmented surfaces restrict clump growth increasingly as snow builds up.
+                    connectivity *= 1.0 - 0.35 * (1.0 - fraction)
+                            * Math.min(1.0, probability * attempts / 30.0);
+                    capture.surface.threshold[i] = coverageThreshold(
+                            expectedCoverage(probability, attempts * connectivity));
                 }
                 long serial = preloadSerial;
                 long seed =
@@ -4352,7 +5534,8 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
         }
 
         private boolean clearSnowForPreload(Block block) {
-            rememberLeafOverlay(block);
+            if (protectedSnow(block)) return false;
+            rememberLeafOverlay(block, true);
             org.bukkit.block.BlockState replacement = block.getState();
             replacement.setType(Material.AIR);
             BlockFadeEvent event = new BlockFadeEvent(block, replacement);
@@ -4381,14 +5564,27 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
             }
         }
 
-        private double preloadThreshold(Key key, int y) {
-            return coverageThreshold(expectedCoverage(coldAccumulationChance(key, y)));
+        private double observedStormAttempts(UUID world) {
+            if (stormSampleWinter == winterId()) {
+                long sum = 0;
+                int count = 0;
+                for (Map.Entry<Key, Integer> sample : stormAttemptSamples.entrySet()) {
+                    if (!sample.getKey().world.equals(world)) continue;
+                    sum += sample.getValue();
+                    count++;
+                }
+                if (count > 0) return (double) sum / count;
+            }
+            // Old saved chunks have no measurement. The actual budget may be lower under load.
+            double nominal = SNOW_ACCUMULATION_MILLIS * 1_000_000.0 / DEPOSITION_INTERVAL_NANOS;
+            return nominal * 0.5;
         }
 
-        private static double expectedCoverage(double probability) {
-            double events = SNOW_ACCUMULATION_MILLIS * 1_000_000.0 / DEPOSITION_INTERVAL_NANOS;
+        private static double expectedCoverage(double probability, double events) {
             double footprint = 1.0 + (CLUMP_EXTRA_MIN + CLUMP_EXTRA_MAX) * 0.5;
-            return -Math.expm1(-events * footprint * probability / 256.0);
+            double exposure = events * footprint * probability / 256.0;
+            double overlap = Math.max(0.6, 1.0 - 0.2 * probability * events / 150.0);
+            return -Math.expm1(-exposure * overlap);
         }
 
         private static double coverageThreshold(double coverage) {
@@ -4416,10 +5612,10 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
         }
 
         private static double snowPatchNoise(int x, int z, long seed) {
-            // Four-block patches share lattice corners across chunk boundaries, including at
+            // Two-block patches share lattice corners across chunk boundaries, including at
             // negative coordinates. Only the winter/world seed changes the random field.
-            int gx = x >> 2, gz = z >> 2;
-            double tx = (x & 3) * 0.25, tz = (z & 3) * 0.25;
+            int gx = x >> 1, gz = z >> 1;
+            double tx = (x & 1) * 0.5, tz = (z & 1) * 0.5;
             tx = tx * tx * (3 - 2 * tx);
             tz = tz * tz * (3 - 2 * tz);
             double a = snowPatchCorner(gx, gz, seed), b = snowPatchCorner(gx + 1, gz, seed);
@@ -4455,6 +5651,7 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
                     Block block = world.getBlockAt(x(position), y(position), z(position));
                     if (block.getType() == Material.SNOW
                             && !snowy(block.getBiome())
+                            && !protectedSnow(block)
                             && clearSnowForPreload(block)) changes[0]++;
                 }
                 for (int i = 0; i < 256; i++) {
@@ -4485,6 +5682,7 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
             final Set<Long> clear = new HashSet<>();
             final int[] y = new int[256];
             final double[] threshold = new double[256];
+            final double[] probability = new double[256];
             final boolean[] eligible = new boolean[256];
         }
 
@@ -4548,6 +5746,18 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
         }
 
         private void tick() {
+            advanceProtectionSelection();
+            if (protectionDirty) {
+                protectionDirty = false;
+                saveAsync(null);
+            }
+            boolean clearWindow = summerClearWindow();
+            boolean justCleared = clearWindow && !wasSummerClearWindow;
+            if (justCleared)
+                for (World world : Bukkit.getWorlds())
+                    if (world.getEnvironment() == World.Environment.NORMAL)
+                        for (Chunk chunk : world.getLoadedChunks()) clearSummerChunk(chunk);
+            wasSummerClearWindow = clearWindow;
             long now = System.nanoTime(), millis = System.currentTimeMillis();
             if (enabled
                     && (season() == Season.FALL || season() == Season.WINTER)
@@ -4600,7 +5810,10 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
                 if (!admitSnow(state)) continue;
                 observeStorm(state, false);
                 reconcile(world, state);
-                boolean deposit = !Weather.tridentRainActive(world) && (forced || world.hasStorm());
+                boolean deposit =
+                        !justCleared
+                                && !Weather.tridentRainActive(world)
+                                && (forced || world.hasStorm());
                 if (deposit && !state.preloading && now >= state.nextDeposit) {
                     state.nextDeposit = now + DEPOSITION_INTERVAL_NANOS;
                     depositClump(world, key, changes);
@@ -4611,11 +5824,15 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
 
         private void depositClump(World world, Key key, int[] changes) {
             if (changes[0] > SNOW_CHANGES_PER_TICK - CLUMP_EXTRA_MAX - 1) return;
+            SnowChunk stormChunk = active.get(key);
+            if (stormChunk != null && stormChunk.fullStormCandidate
+                    && stormChunk.stormEnd == lateFallUntilMillis && initialStormActive())
+                stormChunk.stormAttempts++;
             ThreadLocalRandom random = ThreadLocalRandom.current();
             int x = (key.x << 4) + random.nextInt(16), z = (key.z << 4) + random.nextInt(16);
             Block seed = depositionSite(world, x, z);
             if (seed == null) return;
-            double chance = accumulationChance(key, seed.getY());
+            double chance = accumulationChance(key, seed.getY(), seed.getBiome());
             if (random.nextDouble() >= chance || !form(seed)) return;
             changes[0]++;
             growClump(seed, chance, random.nextInt(CLUMP_EXTRA_MIN, CLUMP_EXTRA_MAX + 1), changes);
@@ -4631,7 +5848,8 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
             if (top.getType() == Material.SNOW || top.getY() + 1 >= world.getMaxHeight())
                 return null;
             Block place = top.getRelative(0, 1, 0);
-            return place.getY() >= minimumSnowY(key) && !snowy(place.getBiome()) ? place : null;
+            Biome biome = place.getBiome();
+            return place.getY() >= minimumSnowY(key, biome) && !snowy(biome) ? place : null;
         }
 
         private void growClump(Block seed, double seedChance, int extra, int[] changes) {
@@ -4659,7 +5877,8 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
                                 1.0,
                                 accumulationChance(
                                                 new Key(world.getUID(), xx >> 4, zz >> 4),
-                                                next.getY())
+                                                next.getY(),
+                                                next.getBiome())
                                         / seedChance)) continue;
                 if (!form(next)) continue;
                 extra--;
@@ -4741,6 +5960,7 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
         }
 
         private void forget(Block block) {
+            unprotect(block);
             disown(block);
             SnowChunk state = active.get(key(block.getChunk()));
             if (state != null) removeSnow(state, pack(block.getX(), block.getY(), block.getZ()));
@@ -4809,12 +6029,13 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
         private void indexSnow(World world, SnowChunk state, long position) {
             Block block = world.getBlockAt(x(position), y(position), z(position));
             if (block.getType() != Material.SNOW) {
+                unprotect(block);
                 removeSnow(state, position);
                 return;
             }
             rememberLeafOverlay(block);
             state.snow.add(position);
-            if (snowy(block.getBiome())) removeMeltable(state, position);
+            if (protectedSnow(block)) removeMeltable(state, position);
             else if (!state.meltable.slots.containsKey(position)) {
                 state.meltable.add(position);
                 state.meltCost += 1.0 / meltRate(y(position), false);
@@ -4907,7 +6128,7 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
                     removeSnow(state, target.position);
                     continue;
                 }
-                if (snowy(block.getBiome())) {
+                if (protectedSnow(block)) {
                     removeMeltable(state, target.position);
                     pendingMelt = null;
                     continue;
@@ -5028,6 +6249,37 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
                         && profile.rateScale <= 2)) throw new IOException("Invalid snow profile");
                 snowProfile = profile;
             }
+            int protectedFirst = in.read();
+            if (protectedFirst >= 0) {
+                int marker =
+                        (protectedFirst << 24)
+                                | (in.readUnsignedByte() << 16)
+                                | (in.readUnsignedByte() << 8)
+                                | in.readUnsignedByte();
+                if (marker != SNOW_PROTECTION_MAGIC)
+                    throw new IOException("Unknown protected snow state");
+                int chunks = in.readInt();
+                if (chunks < 0 || chunks > 5_000_000)
+                    throw new IOException("Invalid protected snow chunks");
+                for (int i = 0; i < chunks; i++) {
+                    Key key =
+                            new Key(
+                                    new UUID(in.readLong(), in.readLong()),
+                                    in.readInt(),
+                                    in.readInt());
+                    int count = in.readInt();
+                    if (count < 0 || count > 1_048_576)
+                        throw new IOException("Invalid protected snow count");
+                    Set<Long> positions = new HashSet<>();
+                    for (int j = 0; j < count; j++) {
+                        long pos = in.readLong();
+                        if ((x(pos) >> 4) != key.x || (z(pos) >> 4) != key.z)
+                            throw new IOException("Protected snow is outside its chunk");
+                        positions.add(pos);
+                    }
+                    if (!positions.isEmpty()) protectedLayers.put(key, positions);
+                }
+            }
         }
 
         private void writeState(DataOutputStream out) throws IOException {
@@ -5051,9 +6303,27 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
                 out.writeDouble(profile.maxProbability);
                 out.writeDouble(profile.rateScale);
             }
+            out.writeInt(SNOW_PROTECTION_MAGIC);
+            out.writeInt(protectedLayers.size());
+            for (var entry : protectedLayers.entrySet()) {
+                Key key = entry.getKey();
+                out.writeLong(key.world.getMostSignificantBits());
+                out.writeLong(key.world.getLeastSignificantBits());
+                out.writeInt(key.x);
+                out.writeInt(key.z);
+                out.writeInt(entry.getValue().size());
+                for (long pos : entry.getValue()) out.writeLong(pos);
+            }
         }
 
         private void status(CommandSender sender) {
+            sender.sendMessage(
+                    "§eProtected snow layers: §f"
+                            + protectedLayers.values().stream().mapToLong(Set::size).sum()
+                            + "§e; snowzone scan: §f"
+                            + (protectionSelection == null
+                                    ? "idle"
+                                    : protectionSelection.done + "/" + protectionSelection.total));
             long remaining = Math.max(0, lateFallUntilMillis - System.currentTimeMillis());
             int preloads = pendingPreloads.size();
             long indexing =
@@ -5087,7 +6357,8 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
                 sender.sendMessage(
                         String.format(
                                 Locale.ROOT,
-                                "§eSnow profile: min %.5f, max %.5f, rate scale %.3f; upper Y%d.",
+                                "§eSnow profile: base min %.5f, max %.5f, rate scale %.3f; upper"
+                                        + " Y%d.",
                                 profile.minProbability,
                                 profile.maxProbability,
                                 profile.rateScale,
@@ -5095,14 +6366,28 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
             for (World world : Bukkit.getWorlds()) {
                 if (world.getEnvironment() != World.Environment.NORMAL) continue;
                 Key key = new Key(world.getUID(), 0, 0);
+                int floor = coldSnowLine(key);
                 sender.sendMessage(
-                        "§eCold-season snow line in §f"
-                                + world.getName()
-                                + "§e: §fY"
-                                + coldSnowLine(key)
-                                + "§e (sea level Y"
-                                + seaLevel(key)
-                                + ").");
+                        String.format(
+                                Locale.ROOT,
+                                "§eCold-season snow line in §f%s§e: §fY%d§e (sea level Y%d);"
+                                    + " minimum multiplier §f%.2fx§e, effective chance §f%.5f§e.",
+                                world.getName(),
+                                floor,
+                                seaLevel(key),
+                                lowSnowLineMultiplier(seaLevel(key), floor),
+                                coldAccumulationChance(key, floor)));
+                int hotFloor = coldSnowLine(key, true);
+                sender.sendMessage(
+                        String.format(
+                                Locale.ROOT,
+                                "§eHot-biome snow line in §f%s§e: §fY%d§e (Y%d–%d); minimum"
+                                        + " multiplier §f1.00x§e, effective chance §f%.5f§e.",
+                                world.getName(),
+                                hotFloor,
+                                HOT_SNOW_LINE_MIN_Y,
+                                HOT_SNOW_LINE_MAX_Y,
+                                coldAccumulationChance(key, hotFloor, true)));
             }
             int count = active.values().stream().mapToInt(s -> s.snow.positions.size()).sum();
             sender.sendMessage(
@@ -5135,7 +6420,7 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
                             + MELT_RATE_LOW * MELT_RATE_MULTIPLIER
                             + " at Y90, "
                             + MELT_RATE_HIGH * MELT_RATE_MULTIPLIER
-                            + " at Y140+; snowy biomes never melt§e.");
+                            + " at Y140+; first-load snow and /snowzone layers never melt§e.");
         }
 
         private static final class SnowChunk {
@@ -5144,7 +6429,7 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
             final Set<Long> dirty = new HashSet<>();
             final Map<Long, Long> vetoed = new HashMap<>();
             long nextDeposit, admissionTick, coverageWinter = Long.MIN_VALUE, stormEnd;
-            int coverageFlags;
+            int coverageFlags, stormAttempts;
             double meltCost;
             boolean ready, admitted, preloading, fullStormCandidate;
 
@@ -5179,6 +6464,7 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
         private boolean form(Block block) {
             if (enabled && Weather.tridentRainActive(block.getWorld())) return false;
             if (!block.getType().isAir() || block.getLightFromBlocks() >= 10) return false;
+            captureInitialSnow(block.getChunk());
             Snow snow = (Snow) Material.SNOW.createBlockData();
             snow.setLayers(1);
             if (!block.canPlace(snow)) return false;
@@ -5203,7 +6489,7 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
         }
 
         private void melt(Block block) {
-            if (snowy(block.getBiome()) || !(block.getBlockData() instanceof Snow snow)) return;
+            if (protectedSnow(block) || !(block.getBlockData() instanceof Snow snow)) return;
             rememberLeafOverlay(block);
             BlockData replacement;
             if (snow.getLayers() == 1) replacement = Material.AIR.createBlockData();
@@ -5231,6 +6517,8 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
         private boolean thawing;
 
         private void shutdown() {
+            initialSnow.clear();
+            initialScans.clear();
             if (manager != null && listener != null) manager.removePacketListener(listener);
             // A login registry cannot be shrunk while a client stays connected. A plugin
             // unload (unlike /season disable) needs a reconnect to return to the server registry.
@@ -5261,7 +6549,7 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
         }
     }
 
-    private record BiomeSession(int[] snowIds, int[] rainIds, int globalBits) {}
+    private record BiomeSession(int[] snowIds, int[] rainIds, boolean[] hotIds, int globalBits) {}
 
     private static byte[] packetBytes(PacketContainer packet) throws IOException {
         Object buffer = packet.serializeToBuffer();
@@ -5313,6 +6601,7 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
             int sections,
             BiomeSession session,
             int minimumSnowY,
+            int hotMinimumSnowY,
             boolean rainOverride)
             throws IOException {
         ByteArrayInputStream bytes = new ByteArrayInputStream(source);
@@ -5359,7 +6648,9 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
                     int rain = session.rainIds[id];
                     changed |= rain != id;
                     id = rain;
-                } else if (cellY + 3 >= minimumSnowY && id >= 0 && id < session.snowIds.length) {
+                } else if (id >= 0
+                        && id < session.snowIds.length
+                        && cellY + 3 >= (session.hotIds[id] ? hotMinimumSnowY : minimumSnowY)) {
                     int snow = session.snowIds[id];
                     changed |= snow != id;
                     id = snow;
@@ -5809,7 +7100,9 @@ public final class Seasons implements Listener, CommandExecutor, TabCompleter {
             for (int i = 0; i < states.length; i++) {
                 String id = states[i].split("\\[", 2)[0];
                 seasonalStates[i] =
-                        id.equals("minecraft:oak_leaves") || id.equals("minecraft:birch_leaves");
+                        id.equals("minecraft:oak_leaves")
+                                || id.equals("minecraft:birch_leaves")
+                                || id.equals("minecraft:dark_oak_leaves");
             }
             logTypes = logs;
             positions = new int[size];

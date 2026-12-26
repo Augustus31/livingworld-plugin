@@ -37,6 +37,11 @@ commands:
   raid:
     description: Set the daily natural raid probability
     permission: firstplugin.raid
+
+  snowzone:
+    description: Protect existing snow layers
+    usage: /snowzone <x1> <y1> <z1> <x2> <y2> <z2>
+    permission: firstplugin.snowzone
 permissions:
   firstplugin.vzone:
     description: Allows managing villager zones
